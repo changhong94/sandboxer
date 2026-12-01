@@ -41,7 +41,7 @@ func ofd(f *os.File, typ int16, offset int64, wait bool) error {
 			continue
 		}
 		if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EACCES) {
-			return ErrBusy
+			return fmt.Errorf("%w: lock=%q offset=%d type=%d wait=%t", ErrBusy, f.Name(), offset, typ, wait)
 		}
 		return err
 	}
@@ -95,7 +95,10 @@ func (o *DirectoryOwner) Close() error {
 	}
 	f := o.file
 	o.file = nil
-	return f.Close()
+	// Explicitly end ownership before closing. A concurrently forked child can
+	// retain this open file description until exec, despite O_CLOEXEC.
+	// Borrowers must already be stopped, as required by the owner contract.
+	return errors.Join(ofd(f, unix.F_UNLCK, ownerByte, false), f.Close())
 }
 
 // Validate checks the stable lock inode before a borrower opens another DIFF.
