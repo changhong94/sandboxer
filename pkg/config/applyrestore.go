@@ -10,6 +10,10 @@ import (
 // cold-start workload overrides: launch, mounts, files, init, metadata and the
 // immutable disk graph continue to come exclusively from E.
 func ApplyRestoreRules(artifact *PortableSandboxConfig, host *SandboxConfig, presence FieldPresence) (*SandboxConfig, *PortableSandboxConfig, error) {
+	return applyRestoreRules(artifact, host, presence, artifact.Clone)
+}
+
+func applyRestoreRules(artifact *PortableSandboxConfig, host *SandboxConfig, presence FieldPresence, clone func() (*PortableSandboxConfig, error)) (*SandboxConfig, *PortableSandboxConfig, error) {
 	if artifact == nil {
 		return nil, nil, errors.New("run --restore: referenced Sandbox has no portable config")
 	}
@@ -37,7 +41,7 @@ func ApplyRestoreRules(artifact *PortableSandboxConfig, host *SandboxConfig, pre
 		return nil, nil, err
 	}
 
-	c0, err := artifact.Clone()
+	c0, err := clone()
 	if err != nil {
 		return nil, nil, err
 	}

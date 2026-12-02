@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -18,6 +19,45 @@ import (
 )
 
 const templateMemoryBudget = uint64(1 << 30)
+
+// Background catalog warming cannot cycle an oversubscribed working set through
+// the bounded cache. Demand restore retains ordinary eviction and lease rules.
+type templatePreparationOnly struct{}
+
+// A prepared catalog already attempted admission within its fixed RAM budget.
+// A missing representation must use the ordinary authenticated private pager,
+// rather than evicting another candidate and fully expanding RAM on each claim.
+type templateLookupOnly struct{}
+
+// The shared controller has one configured RAM representation cache. Queue
+// demand builders locally before the cross-process flock: retrying LOCK_NB on
+// timers lets later goroutines repeatedly overtake an older demand. This is
+// only admission; the existing file lock and active-backing leases stay intact.
+var templateBuildTurn = make(chan struct{}, 1)
+
+func acquireTemplateBuildTurn(ctx context.Context, background bool) (func(), bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if background {
+		select {
+		case templateBuildTurn <- struct{}{}:
+			return func() { <-templateBuildTurn }, true, nil
+		default:
+			return nil, false, nil
+		}
+	}
+	select {
+	case templateBuildTurn <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-templateBuildTurn
+			return nil, false, err
+		}
+		return func() { <-templateBuildTurn }, true, nil
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
+	}
+}
 
 // prepareTemplateMemory creates an expendable, root-private sparse representation
 // of an authenticated snapshot. The durable source remains authoritative. CH
@@ -94,18 +134,51 @@ func prepareTemplateMemoryStorage(ctx context.Context, root, stateDir, identity 
 		*release = func() { _ = f.Close() }
 		return true, nil
 	}
+	lookup, _ := ctx.Value(templateLookupOnly{}).(bool)
+	started := time.Now()
+	var queued, fileWait, scan, copyTime, syncTime time.Duration
+	result := "fallback"
+	defer func() {
+		if os.Getenv("KUASAR_POOL_TRACE") == "1" {
+			log.Printf("[template RAM timing] lookup=%t result=%s queue=%s lock=%s scan=%s copy=%s sync=%s total=%s", lookup, result, queued, fileWait, scan, copyTime, syncTime, time.Since(started))
+		}
+	}()
+	background, _ := ctx.Value(templatePreparationOnly{}).(bool)
+	leaveTurn, entered, err := func() (func(), bool, error) {
+		if lookup {
+			return func() {}, true, ctx.Err()
+		}
+		return acquireTemplateBuildTurn(ctx, background)
+	}()
+	queued = time.Since(started)
+	if err != nil || !entered {
+		return false, err
+	}
+	defer leaveTurn()
 	lock, err := os.OpenFile(filepath.Join(dir, "lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return false, err
 	}
 	defer lock.Close()
+	lockStarted := time.Now()
+	mode := unix.LOCK_EX
+	if lookup {
+		mode = unix.LOCK_SH
+	}
 	for {
-		err = unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		err = unix.Flock(int(lock.Fd()), mode|unix.LOCK_NB)
 		if err == nil {
 			break
 		}
 		if !errors.Is(err, unix.EWOULDBLOCK) {
 			return false, err
+		}
+		// A catalog slot must not wait behind demand RAM expansion merely to
+		// populate an optional representation. Its authenticated source and
+		// private plan remain valid without this cache entry. Foreground
+		// restores still wait/cancel normally and never bypass a live lease.
+		if lookup || background {
+			return false, nil
 		}
 		select {
 		case <-ctx.Done():
@@ -114,16 +187,22 @@ func prepareTemplateMemoryStorage(ctx context.Context, root, stateDir, identity 
 		}
 	}
 	defer unix.Flock(int(lock.Fd()), unix.LOCK_UN)
+	fileWait = time.Since(lockStarted)
 	sum := sha256.Sum256([]byte(identity))
 	path := filepath.Join(dir, hex.EncodeToString(sum[:])+".ram")
 	if info, err := os.Lstat(path); err == nil {
 		if !info.Mode().IsRegular() || info.Mode().Perm() != 0400 || uint64(info.Size()) != size {
 			return false, fmt.Errorf("invalid cached template memory")
 		}
+		result = "hit"
 		return link(path)
 	} else if !os.IsNotExist(err) {
 		return false, err
 	}
+	if lookup {
+		return false, nil
+	}
+	scanStarted := time.Now()
 	var dataBytes uint64
 	for off := uint64(0); off < size; {
 		run, err := source.RunAt(off, size-off)
@@ -177,6 +256,9 @@ func prepareTemplateMemoryStorage(ctx context.Context, root, stateDir, identity 
 		used += n
 		files = append(files, cached{filepath.Join(dir, e.Name()), n, i.ModTime(), uint64(stat.Nlink)})
 	}
+	if background, _ := ctx.Value(templatePreparationOnly{}).(bool); background && used+dataBytes > budget {
+		return false, nil
+	}
 	sort.Slice(files, func(i, j int) bool { return files[i].modified.Before(files[j].modified) })
 	for _, f := range files {
 		if used+dataBytes <= budget {
@@ -213,6 +295,8 @@ func prepareTemplateMemoryStorage(ctx context.Context, root, stateDir, identity 
 	if used+dataBytes > budget {
 		return false, nil
 	}
+	scan = time.Since(scanStarted)
+	copyStarted := time.Now()
 	file, err := os.CreateTemp(dir, ".building-")
 	if err != nil {
 		return false, err
@@ -255,6 +339,8 @@ func prepareTemplateMemoryStorage(ctx context.Context, root, stateDir, identity 
 		}
 		off = end
 	}
+	copyTime = time.Since(copyStarted)
+	syncStarted := time.Now()
 	if err := file.Chmod(0400); err != nil {
 		return false, err
 	}
@@ -276,5 +362,7 @@ func prepareTemplateMemoryStorage(ctx context.Context, root, stateDir, identity 
 			return false, err
 		}
 	}
+	syncTime = time.Since(syncStarted)
+	result = "built"
 	return link(path)
 }

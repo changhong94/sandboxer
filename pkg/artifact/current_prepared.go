@@ -24,6 +24,13 @@ type PreparedCurrentDependencies struct {
 	directory, owner string
 	files            map[string]preparedCurrentFile
 }
+
+// CandidateCurrentDependencies shares authenticated immutable identities within
+// a live storage capability. It contains no slot owner, writer, mapping or FD.
+type CandidateCurrentDependencies struct {
+	scope *refTarstreams
+	files map[string]preparedCurrentFile
+}
 type currentDependenciesKey struct{}
 
 func WithPreparedCurrentDependencies(ctx context.Context, p *PreparedCurrentDependencies) context.Context {
@@ -33,7 +40,27 @@ func (s *ProcessStorage) PrepareCurrentDependencies(ctx context.Context, owner *
 	if err := owner.Validate(); err != nil {
 		return nil, err
 	}
-	p := &PreparedCurrentDependencies{scope: s.ref, directory: owner.Directory, owner: owner.Identity, files: map[string]preparedCurrentFile{}}
+	p, err := s.PrepareCandidateCurrentDependencies(ctx, cfg, locations, owner.Directory)
+	if err != nil {
+		return nil, err
+	}
+	return s.BindCurrentDependencies(p, owner)
+}
+
+// Final retention rechecks owner, resolution and file version. Proofs never
+// transfer between independently authorized storage capabilities.
+func (s *ProcessStorage) BindCurrentDependencies(p *CandidateCurrentDependencies, owner *diffstore.DirectoryOwner) (*PreparedCurrentDependencies, error) {
+	if p == nil || s == nil || s.ref != p.scope {
+		return nil, errors.New("candidate dependency scope mismatch")
+	}
+	if err := owner.Validate(); err != nil {
+		return nil, err
+	}
+	return &PreparedCurrentDependencies{scope: p.scope, directory: owner.Directory, owner: owner.Identity, files: p.files}, nil
+}
+
+func (s *ProcessStorage) PrepareCandidateCurrentDependencies(ctx context.Context, cfg *config.PortableSandboxConfig, locations config.RefLocations, relativeDir string) (*CandidateCurrentDependencies, error) {
+	p := &CandidateCurrentDependencies{scope: s.ref, files: map[string]preparedCurrentFile{}}
 	for _, dep := range portableDiskRefs(cfg) {
 		if _, ok := p.files[dep.raw]; ok {
 			continue
@@ -49,7 +76,7 @@ func (s *ProcessStorage) PrepareCurrentDependencies(ctx context.Context, owner *
 		if ref.Scheme != manifest.RefSchemeFile || ref.Digest == "" || ref.Location == "" {
 			continue
 		}
-		path, err := locations.ResolveFile(ref, owner.Directory)
+		path, err := locations.ResolveFile(ref, relativeDir)
 		if err != nil {
 			return nil, err
 		}

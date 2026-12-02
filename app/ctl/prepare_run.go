@@ -127,7 +127,7 @@ func prepareRunContext(parent context.Context, args []string, files *PreparedFil
 	// neither side can advertise Ready without the normal final durable staging.
 	var firstSource *slotCatalogSource
 	if spec.RestoreOnly && files != nil && len(files.Catalogs) > 0 {
-		source := prepareFirstSlotSource(ctx, files.Catalogs[0], spec.Network.MAC)
+		source := prepareFirstSlotSource(ctx, files.Catalogs[0], spec.Network.MAC, len(files.Catalogs))
 		firstSource = &source
 		defer func() {
 			if firstSource.close != nil {
@@ -298,10 +298,12 @@ type preparedLaunch struct {
 }
 
 type preparedSourceRequest struct {
-	Ref            string            `json:"ref"`
-	SandboxHint    string            `json:"sandbox_hint,omitempty"`
-	Locations      map[string]string `json:"locations"`
-	ManifestConfig string            `json:"manifest_config"`
+	stageFiles      map[string]restore.StageFileVersion
+	shareCandidates bool
+	Ref             string            `json:"ref"`
+	SandboxHint     string            `json:"sandbox_hint,omitempty"`
+	Locations       map[string]string `json:"locations"`
+	ManifestConfig  string            `json:"manifest_config"`
 }
 
 func prepareAssignedSources(ctx context.Context, req preparedSourceRequest, networkMAC ...string) (*restore.PreparedSources, func(), error) {
@@ -346,7 +348,8 @@ func prepareAssignedSourcesUsing(ctx context.Context, req preparedSourceRequest,
 		canonical = ref.String()
 	}
 	opts := restore.Options{SnapshotPath: path, SnapshotRef: canonical, SandboxRefHint: req.SandboxHint, RefLocations: locations, ManifestCfg: cfg,
-		Fetcher: storage.Fetcher(), CustomerKeyFn: storage.CustomerKeyFunc(), LocalCodec: storage.LocalCodec(), LocalRequired: storage.LocalRequired()}
+		CandidateVersions: sharedCandidateVersions(req),
+		Fetcher:           storage.Fetcher(), CustomerKeyFn: storage.CustomerKeyFunc(), LocalCodec: storage.LocalCodec(), LocalRequired: storage.LocalRequired()}
 	for _, candidate := range candidates {
 		match, matchErr := candidate.Matches(opts)
 		if matchErr != nil {
@@ -416,6 +419,16 @@ func validatePreparedDescriptors(launch, prepared, task int, cgroup string) erro
 			return errors.New("prepared descriptors must be distinct and at least 3")
 		}
 		seen[fd] = true
+	}
+	return nil
+}
+
+// A single candidate already has a bounded O(slots) private plan. Keep its
+// fully prepared handoff; late binding is useful when catalog entries multiply
+// the private writer count. This decision depends on catalog cardinality only.
+func sharedCandidateVersions(req preparedSourceRequest) map[string]restore.StageFileVersion {
+	if req.shareCandidates {
+		return req.stageFiles
 	}
 	return nil
 }

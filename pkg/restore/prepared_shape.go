@@ -1,6 +1,7 @@
 package restore
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -75,6 +76,12 @@ func validatePreparedShape(configJSON, stateJSON []byte, cpu int, declaredCap, a
 // just a template name. Dynamic headroom, run identity and source ownership are
 // still checked by Run. These receipts allocate no VM and execute no guest code.
 func resolvePreparedShape(configJSON, stateJSON []byte, cpu int, declaredCap, archiveBase uint64, opts Options) (preparedShape, error) {
+	// Shared candidates have no per-slot plan. Reuse their scalar receipt only
+	// after claim authorization and exact snapshot/parameter binding.
+	if p := opts.PreparedSources; p != nil && p.taken && !p.closed && p.sharedAccessOwned && p.shared != nil && p.snapshot != nil && opts.PrivateRAMFork && p.snapshot.ArchiveBase == archiveBase && bytes.Equal(configJSON, p.snapshot.ConfigJSON) && bytes.Equal(stateJSON, p.snapshot.StateJSON) {
+		return p.stagedShape(cpu, declaredCap)
+	}
+
 	if p := opts.PreparedSources; p != nil && p.taken && p.slotPlan != nil && opts.PrivateRAMFork && p.slotPlan.cpu == cpu && p.slotPlan.capacity == declaredCap && p.snapshot.ArchiveBase == archiveBase {
 		return p.slotPlan.shape, nil
 	}

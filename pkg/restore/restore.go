@@ -17,7 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -59,6 +59,10 @@ import (
 // Disk refs in the referenced Sandbox E likewise support manifest:// when
 // Fetcher is set. Parent .sandbox refs are always narrowed to their Payload.
 type Options struct {
+	// Trusted catalog versions, supplied only by private slot preparation.
+	CandidateVersions map[string]StageFileVersion
+	// Private to authenticated slot preparation; never supplied by request input.
+	stagedImage       *preparedImage
 	RestoreEnvdInit   []byte
 	RestoreEnvdSocket string
 	PreparedSources   *PreparedSources
@@ -75,6 +79,7 @@ type Options struct {
 	EnableCheckpoint    bool // persistent multi-version writable disks
 	CurrentRun          *artifact.CurrentRun
 	checkpointPlan      *sandbox.CheckpointDiskPlan
+	blankWriters        map[string]*diffstore.BlankCheckpoint
 	checkpointReopen    []string
 	checkpointOwner     *diffstore.DirectoryOwner
 	SnapshotPath        string                 // file path; mutually exclusive with SnapshotManifestKey
@@ -163,11 +168,30 @@ func Run(ctx context.Context, opts Options) (code int, retErr error) {
 		if len(phases) == 0 {
 			return
 		}
-		var lines strings.Builder
-		for _, p := range phases {
-			fmt.Fprintf(&lines, "[restore timing] sid=%s phase=%s elapsed=%s start_ns=%d end_ns=%d pid=%d start_tid=%d end_tid=%d process_cpu_ns=%d\n", opts.SandboxID, p.name, p.end.Sub(p.start), p.start.UnixNano(), p.end.UnixNano(), os.Getpid(), p.startTID, p.endTID, p.processCPU)
+		// Keep every phase inside the measured path, but avoid the generic
+		// formatter and repeated growing buffers for numeric trace records.
+		lines := make([]byte, 0, len(phases)*256)
+		pid := int64(os.Getpid())
+		appendNum := func(key string, value int64) {
+			lines = append(lines, key...)
+			lines = strconv.AppendInt(lines, value, 10)
 		}
-		log.Print(lines.String())
+		for _, p := range phases {
+			lines = append(lines, "[restore timing] sid="...)
+			lines = append(lines, opts.SandboxID...)
+			lines = append(lines, " phase="...)
+			lines = append(lines, p.name...)
+			lines = append(lines, " elapsed="...)
+			lines = append(lines, p.end.Sub(p.start).String()...)
+			appendNum(" start_ns=", p.start.UnixNano())
+			appendNum(" end_ns=", p.end.UnixNano())
+			appendNum(" pid=", pid)
+			appendNum(" start_tid=", int64(p.startTID))
+			appendNum(" end_tid=", int64(p.endTID))
+			appendNum(" process_cpu_ns=", p.processCPU)
+			lines = append(lines, '\n')
+		}
+		log.Print(string(lines))
 		phases = phases[:0]
 	}
 	defer flushRestore()
@@ -233,7 +257,12 @@ func Run(ctx context.Context, opts Options) (code int, retErr error) {
 		opts.CHBinary = "cloud-hypervisor"
 	}
 	markRestore("host_setup")
-	preparedSources, err := opts.PreparedSources.take(opts)
+	var preparedSources bool
+	if opts.PreparedSources != nil && opts.PreparedSources.shared != nil {
+		preparedSources, err = opts.PreparedSources.takeMetadata(opts)
+	} else {
+		preparedSources, err = opts.PreparedSources.take(opts)
+	}
 	if err != nil {
 		return -1, fmt.Errorf("prepared sources: %w", err)
 	}
@@ -300,7 +329,7 @@ func Run(ctx context.Context, opts Options) (code int, retErr error) {
 	opts.ArtifactRelativeDir = sandboxSource.RelativeDir
 	opts.borrowedDiskSource = sandboxSource
 	sourcebind.ApplyDefaultBootBindings(opts.HostCfg, sandboxSource.Root.Portable, sandboxSource.RelativeDir)
-	merged, c0, err := config.ApplyRestoreRules(sandboxSource.Root.Portable, opts.HostCfg, opts.HostPresence)
+	merged, c0, err := opts.PreparedSources.applyCandidateRestoreRules(sandboxSource.Root.Portable, opts.HostCfg, opts.HostPresence)
 	if err != nil {
 		return -1, err
 	}
@@ -344,13 +373,17 @@ func Run(ctx context.Context, opts Options) (code int, retErr error) {
 			return -1, err
 		}
 		if !stagedDisks {
-			bases, baseErr := c0.Checkpointed(sandboxSource.PortableRef)
+			bases, baseErr := opts.PreparedSources.candidateCheckpointed(c0, sandboxSource.PortableRef)
 			if baseErr != nil {
 				return -1, baseErr
 			}
 			stagedDisks, err = opts.PreparedSources.adoptSlotDisks(&snapCfg, bases, &opts)
 			if err == nil && !stagedDisks {
-				opts.checkpointPlan, err = sandbox.PrepareCheckpointDiskPlan(&snapCfg, bases, filepath.Join(sandbox.DefaultBaseDir(opts.BaseRoot, opts.PathID), "checkpoint"), opts.checkpointReopen)
+				var bound bool
+				bound, err = opts.PreparedSources.bindSlotBlanks(&snapCfg, bases, &opts)
+				if err == nil && !bound {
+					opts.checkpointPlan, err = sandbox.PrepareCheckpointDiskPlan(&snapCfg, bases, filepath.Join(sandbox.DefaultBaseDir(opts.BaseRoot, opts.PathID), "checkpoint"), opts.checkpointReopen)
+				}
 			}
 			if err != nil {
 				return -1, err
@@ -750,7 +783,11 @@ func Run(ctx context.Context, opts Options) (code int, retErr error) {
 			clear(key[:])
 			started := time.Now()
 			var releaseTemplate func()
-			templateMemory, releaseTemplate, err = prepareTemplateMemoryLease(ctx, opts.RuntimeRoot, stateDir,
+			memoryCtx := ctx
+			if p := opts.PreparedSources; p != nil && p.shared != nil {
+				memoryCtx = context.WithValue(ctx, templateLookupOnly{}, true)
+			}
+			templateMemory, releaseTemplate, err = prepareTemplateMemoryLease(memoryCtx, opts.RuntimeRoot, stateDir,
 				fmt.Sprintf("%s:%x:%d", opts.SnapshotRef, fingerprint, capBytes), source, capBytes, templateMemoryBudget, os.Getenv("KUASAR_TEMPLATE_MEMORY_CACHE_DIR"))
 			defer releaseTemplate()
 			if err != nil {
@@ -766,6 +803,20 @@ func Run(ctx context.Context, opts Options) (code int, retErr error) {
 		if err := opts.PreparedRestore.UseLayeredMemory(); err != nil {
 			return -1, err
 		}
+	}
+	// Keep the existing one-at-a-time RAM initialization budget even when a
+	// catalog miss uses demand paging instead of expanding a whole carrier.
+	// Slot preparation/refill remains parallel; only the transient restore
+	// working set is admitted here. Release at guest ACK, never at VM deletion.
+	releaseRAMStartup := func() {}
+	if privateRAM && !templateMemory && opts.PreparedSources != nil && opts.PreparedSources.shared != nil {
+		started := time.Now()
+		releaseRAMStartup, err = acquireRAMStartup(ctx)
+		if err != nil {
+			return -1, err
+		}
+		defer releaseRAMStartup() // Covers every setup failure before PostSpawn.
+		logf("RAM startup admission wait=%s", time.Since(started))
 	}
 	if privateRAM && !templateMemory {
 		closePager, err := startPrivatePager(ctx, stateDir, source, capBytes)
@@ -820,6 +871,20 @@ func Run(ctx context.Context, opts Options) (code int, retErr error) {
 			}
 			storage = p.storage.BorrowWithFetcher(opts.Fetcher)
 			retentionCtx = artifact.WithPreparedCurrentDependencies(ctx, p.slotPlan.currentDependencies)
+		}
+		if p := opts.PreparedSources; p != nil && p.shared != nil && p.blankSlot != nil {
+			proof, e := p.boundCurrentDependencies(&opts)
+			if e != nil {
+				return -1, errors.Join(e, storage.Close())
+			}
+			if proof == nil {
+				return -1, errors.Join(errors.New("shared candidate dependency proof missing"), storage.Close())
+			}
+			if err := storage.Close(); err != nil {
+				return -1, err
+			}
+			storage = p.storage.BorrowWithFetcher(opts.Fetcher)
+			retentionCtx = artifact.WithPreparedCurrentDependencies(ctx, proof)
 		}
 		retentionCfg := snapCfg
 		retain := func() error {
@@ -1100,6 +1165,7 @@ func Run(ctx context.Context, opts Options) (code int, retErr error) {
 		// non-nil return aborts the run (ServeAndWait kills CH); we
 		// don't hand back a sandbox whose guest agent is unreachable.
 		PostSpawn: func(pc sandbox.PostSpawnCtx) error {
+			defer releaseRAMStartup()
 			postStarted := time.Now()
 			if opts.PreparedRestore != nil {
 				if !opts.PreparedRestore.RestoreAcknowledged(runDir) {
@@ -1341,7 +1407,10 @@ func reconstructDisk(ctx context.Context, opts Options, diffCustomerKey [32]byte
 		go func() {
 			defer close(immutableDone)
 			var reused bool
-			immutableReader, reused, immutableErr = opts.PreparedSources.takeImage(immutableCtx, erofsBaseURI, opts.ArtifactRelativeDir)
+			immutableReader, reused, immutableErr = opts.stagedImage.take(immutableCtx, erofsBaseURI, opts.ArtifactRelativeDir)
+			if !reused {
+				immutableReader, reused, immutableErr = opts.PreparedSources.takeImage(immutableCtx, erofsBaseURI, opts.ArtifactRelativeDir)
+			}
 			if !reused {
 				immutableReader, _, immutableErr = openEROFSBlockReader(immutableCtx, erofsBaseURI, opts)
 			}
@@ -1423,6 +1492,7 @@ func reconstructDisk(ctx context.Context, opts Options, diffCustomerKey [32]byte
 	if opts.LocalCodec != nil {
 		cowOptions = append(cowOptions, diffstore.WithDiffEncryption(diffCustomerKey, opts.LocalRequired))
 	}
+	diffInit.Reserved = opts.blankWriters[diffPath]
 	cow, err := diffstore.OpenDisk(diffPath, baseReader, diffInit, cowOptions...)
 	if err != nil {
 		return fail(fmt.Errorf("%s: open BlockCOW: %w", diskKey, err))
@@ -1861,6 +1931,13 @@ func preflightRestoreDiskGraphUncached(ctx context.Context, cfg *config.SandboxC
 			return 0, fmt.Errorf("%s is empty", field)
 		}
 		if size, ok := seenImages[raw]; ok {
+			return size, nil
+		}
+		if size, ok, err := opts.stagedImage.validatedSize(ctx, raw, relativeDir); ok {
+			if err != nil {
+				return 0, fmt.Errorf("%s: %w", field, err)
+			}
+			seenImages[raw] = size
 			return size, nil
 		}
 		reader, size, err := openEROFSBlockReader(ctx, raw, opts)

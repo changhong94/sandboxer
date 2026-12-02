@@ -649,6 +649,12 @@ func (p *PortableSandboxConfig) Clone() (*PortableSandboxConfig, error) {
 	if len(raw) > MaxPortableConfigBytes {
 		return nil, fmt.Errorf("portable config exceeds %d bytes", MaxPortableConfigBytes)
 	}
+	return p.cloneValidated(), nil
+}
+
+// cloneValidated is only for a value whose scalar and serialized bounds have
+// already been checked and which has remained immutable since that check.
+func (p *PortableSandboxConfig) cloneValidated() *PortableSandboxConfig {
 	out := *p
 	out.Resources.Allocatable = cloneAllocatable(p.Resources.Allocatable)
 	out.Boot.Root = clonePortableRoot(p.Boot.Root)
@@ -678,7 +684,7 @@ func (p *PortableSandboxConfig) Clone() (*PortableSandboxConfig, error) {
 	out.Launch.Plugin = clonePlugins(p.Launch.Plugin)
 	out.Mounts, out.Files = cloneMounts(p.Mounts), cloneFiles(p.Files)
 	out.Init, out.Metadata = cloneInit(p.Init), cloneMap(p.Metadata)
-	return &out, nil
+	return &out
 }
 
 func (p *PortableSandboxConfig) Validate() error {
@@ -1073,6 +1079,10 @@ func WritePortableSandboxConfig(runDir string, cfg *PortableSandboxConfig) ([]by
 	if err != nil {
 		return nil, err
 	}
+	return writePortableBytes(runDir, raw)
+}
+
+func writePortableBytes(runDir string, raw []byte) ([]byte, error) {
 	if !filepath.IsAbs(runDir) {
 		return nil, fmt.Errorf("portable run directory must be absolute: %q", runDir)
 	}

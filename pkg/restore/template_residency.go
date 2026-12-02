@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"io"
 	"log"
 	"os"
 	"runtime"
@@ -157,9 +158,13 @@ func recordTemplateResidency(s *templateComparison) {
 	}
 }
 
-// Issue bounded asynchronous file readahead while KVM/device restore proceeds.
+// Complete bounded reads in the controller worker while KVM/device restore proceeds.
+// WILLNEED alone may leave cold faults to a short-lived VMM; these reads give
+// the existing shared working set a long-lived charge owner.
 // Reads remain in the request path and are reclaimable normal page cache. No
 // interpretation/execution, pinned RAM, duplicate carrier, or extra VM pool.
+var templateReadScratch = make(chan *[32 << 10]byte, 1)
+
 func warmObservedTemplatePages(ctx context.Context, file *os.File) error {
 	key, _, err := templateResidencyKey(file)
 	if err != nil || key == "" {
@@ -177,16 +182,43 @@ func warmObservedTemplatePages(ctx context.Context, file *os.File) error {
 	}
 	started := time.Now()
 	var bytes uint64
+	if len(ranges) == 0 {
+		return nil
+	}
+	var scratch *[32 << 10]byte
+	select {
+	case scratch = <-templateReadScratch:
+	default:
+		scratch = new([32 << 10]byte)
+	}
+	defer func() {
+		clear(scratch[:])
+		select {
+		case templateReadScratch <- scratch:
+		default:
+		}
+	}()
 	for _, r := range ranges {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := unix.Fadvise(int(file.Fd()), int64(r.off), int64(r.length), unix.FADV_WILLNEED); err != nil {
-			return err
+		for off := r.off; off < r.off+r.length; {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			n := min(uint64(len(scratch)), r.off+r.length-off)
+			got, err := file.ReadAt(scratch[:n], int64(off))
+			if err != nil {
+				return err
+			}
+			if got != int(n) {
+				return io.ErrUnexpectedEOF
+			}
+			off += n
 		}
 		bytes += r.length
 	}
-	log.Printf("TEMPLATE_WORKING_SET advised_bytes=%d ranges=%d elapsed_ns=%d", bytes, len(ranges), time.Since(started).Nanoseconds())
+	log.Printf("TEMPLATE_WORKING_SET read_bytes=%d ranges=%d elapsed_ns=%d", bytes, len(ranges), time.Since(started).Nanoseconds())
 	return nil
 }
 

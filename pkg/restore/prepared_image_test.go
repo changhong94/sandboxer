@@ -81,3 +81,57 @@ func TestPreparedImageFailedOpenAndCanceledConsumer(t *testing.T) {
 		t.Fatalf("ignored deadline: %v %v", ok, err)
 	}
 }
+
+func TestPreparedImageSizeBorrowThenSingleTransfer(t *testing.T) {
+	r := &preparedImageTestReader{}
+	p := beginPreparedImage(context.Background(), "source", "scope", func(context.Context) (diffstore.BlockReader, error) { return r, nil })
+	for _, pair := range [][2]string{{"other", "scope"}, {"source", "other"}} {
+		if _, ok, _ := p.validatedSize(context.Background(), pair[0], pair[1]); ok {
+			t.Fatal("mismatching size receipt")
+		}
+	}
+	for i := 0; i < 2; i++ {
+		if size, ok, err := p.validatedSize(context.Background(), "source", "scope"); !ok || err != nil || size != 4096 {
+			t.Fatalf("size: %v %v %v", size, ok, err)
+		}
+	}
+	if r.closed.Load() != 0 {
+		t.Fatal("size borrow closed reader")
+	}
+	got, ok, err := p.take(context.Background(), "source", "scope")
+	if !ok || err != nil || got != r {
+		t.Fatal("transfer failed")
+	}
+	if _, ok, _ := p.validatedSize(context.Background(), "source", "scope"); ok {
+		t.Fatal("borrow after transfer")
+	}
+	p.close()
+	if r.closed.Load() != 0 {
+		t.Fatal("producer closed backend reader")
+	}
+	got.Close()
+	if r.closed.Load() != 1 {
+		t.Fatal("ownership failure")
+	}
+}
+func TestPreparedImageSizeFailureAndClose(t *testing.T) {
+	failure := errors.New("authentication failed")
+	p := beginPreparedImage(context.Background(), "source", "scope", func(context.Context) (diffstore.BlockReader, error) { return nil, failure })
+	if _, ok, err := p.validatedSize(context.Background(), "source", "scope"); !ok || !errors.Is(err, failure) {
+		t.Fatal("authentication failure hidden")
+	}
+	p.close()
+	r := &preparedImageTestReader{}
+	q := beginPreparedImage(context.Background(), "source", "scope", func(context.Context) (diffstore.BlockReader, error) { return r, nil })
+	if _, ok, err := q.validatedSize(context.Background(), "source", "scope"); !ok || err != nil {
+		t.Fatal(err)
+	}
+	q.close()
+	q.close()
+	if r.closed.Load() != 1 {
+		t.Fatal("unused reader close count")
+	}
+	if _, ok, _ := q.validatedSize(context.Background(), "source", "scope"); ok {
+		t.Fatal("closed reader reused")
+	}
+}

@@ -13,7 +13,11 @@ func (p *PortableSandboxConfig) IsCheckpoint() bool { return p != nil && p.check
 // root's self binding with its real immutable artifact identity. The caller
 // obtains that identity from the running disk plan, never the new output.
 func (p *PortableSandboxConfig) Checkpointed(rootBaseRef string) (*PortableSandboxConfig, error) {
-	clone, err := p.Clone()
+	return p.checkpointed(rootBaseRef, p.Clone)
+}
+
+func (p *PortableSandboxConfig) checkpointed(rootBaseRef string, makeClone func() (*PortableSandboxConfig, error)) (*PortableSandboxConfig, error) {
+	clone, err := makeClone()
 	if err != nil {
 		return nil, err
 	}

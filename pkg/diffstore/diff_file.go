@@ -55,6 +55,7 @@ type diffScratch struct {
 // at CreateSize when no template is present. The caller selects Existing before
 // constructing an initializer; fresh creation never replaces an existing path.
 type DiffInit struct {
+	Reserved   *BlankCheckpoint
 	Existing   bool
 	Template   TemplateFactory
 	CreateSize int64

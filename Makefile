@@ -39,6 +39,8 @@ GO_LDFLAGS     ?= -s -w
 GO_BUILD_FLAGS := -trimpath -ldflags="$(GO_LDFLAGS)"
 BINDIR         := bin/$(TARGET_ARCH)
 BUILD_DIR      := build/$(TARGET_ARCH)
+FORK2_CH_SOURCE ?= $(abspath ../../cloud-hypervisor)
+FORK2_CH_OUTPUT ?= $(abspath $(BUILD_DIR)/fork2-cloud-hypervisor)
 E2E_FIXTURE_DIR ?= $(abspath build/e2e-tools/$(TARGET_ARCH))
 
 # Honor an explicitly provided compiler; otherwise choose the target toolchain.
@@ -71,13 +73,13 @@ sandbox-ctl:
 	GOOS=linux GOARCH=$(GO_ARCH) CGO_ENABLED=0 $(GO) build $(GO_BUILD_FLAGS) -o "$(BINDIR)/sandbox-ctl" ./cmd/sandbox-ctl
 	$(call link_bin,sandbox-ctl)
 
-native-deps:
-	$(MAKE) -C native-deps build TARGET_ARCH=$(TARGET_ARCH)
+native-deps: cloud-hypervisor
 
 cloud-hypervisor:
-	$(MAKE) -C native-deps cloud-hypervisor TARGET_ARCH=$(TARGET_ARCH) BINDIR="bin/$(TARGET_ARCH)"
+	@test "$$(cat "$(FORK2_CH_SOURCE)/PRODUCT")" = fork2
+	CH_TARGET_ARCH="$(TARGET_ARCH)" CH_OUTPUT_ROOT="$(FORK2_CH_OUTPUT)" "$(FORK2_CH_SOURCE)/scripts/build-product.sh"
 	@mkdir -p "$(BINDIR)"
-	cp -f native-deps/bin/$(TARGET_ARCH)/cloud-hypervisor "$(BINDIR)/cloud-hypervisor"
+	cp -f "$(FORK2_CH_OUTPUT)/bin/cloud-hypervisor" "$(BINDIR)/cloud-hypervisor"
 	$(call link_bin,cloud-hypervisor)
 
 test: test-e2e-scripts

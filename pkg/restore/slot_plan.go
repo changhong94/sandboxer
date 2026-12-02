@@ -138,7 +138,18 @@ func (p *PreparedSources) stageForSlot(ctx context.Context, spec sandbox.Runtime
 	started := time.Now()
 	host := &config.SandboxConfig{Resources: spec.Resources, Timeouts: spec.Timeouts, Usage: spec.Usage, Boot: config.BootConfig{Runtime: spec.Bundle}, Network: config.NetworkConfig{TAP: spec.Network.TAP, MAC: spec.Network.MAC, TapFD: spec.Network.TapFD}}
 	host.ApplyDefaults()
-	cfg, c0, err := config.ApplyRestoreRules(p.sandbox.Root.Portable, host, config.FieldPresence{})
+	var cfg *config.SandboxConfig
+	var c0 *config.PortableSandboxConfig
+	var err error
+	if p.shared != nil {
+		p.shared.portableOnce.Do(func() { p.shared.portable, p.shared.portableErr = config.FreezePortable(p.sandbox.Root.Portable) })
+		if p.shared.portableErr != nil {
+			return p.shared.portableErr
+		}
+		cfg, c0, err = p.shared.portable.ApplyRestoreRules(host, config.FieldPresence{})
+	} else {
+		cfg, c0, err = config.ApplyRestoreRules(p.sandbox.Root.Portable, host, config.FieldPresence{})
+	}
 	if err != nil {
 		return err
 	}
@@ -146,9 +157,7 @@ func (p *PreparedSources) stageForSlot(ctx context.Context, spec sandbox.Runtime
 	if err != nil {
 		return err
 	}
-	shapeOpts := p.opts
-	shapeOpts.PrivateRAMFork = true
-	shape, err := resolvePreparedShapeReceipt(p.snapshot.ConfigJSON, p.snapshot.StateJSON, cfg.Resources.Capacity.CPU, cap, p.snapshot.ArchiveBase, shapeOpts, true)
+	shape, err := p.stagedShape(cfg.Resources.Capacity.CPU, cap)
 	if err != nil {
 		return err
 	}
@@ -163,7 +172,7 @@ func (p *PreparedSources) stageForSlot(ctx context.Context, spec sandbox.Runtime
 		return errors.New("catalog CPU shape differs from generic slot")
 	}
 	trace("shape")
-	runtime, err := ResolveRuntimeBinding(ctx, host.Boot.Runtime, c0.Boot.Runtime)
+	runtime, err := p.prepareCandidateRuntime(ctx, host.Boot.Runtime, c0.Boot.Runtime)
 	if err != nil {
 		return err
 	}
@@ -171,6 +180,13 @@ func (p *PreparedSources) stageForSlot(ctx context.Context, spec sandbox.Runtime
 		return err
 	}
 	trace("runtime_binding")
+	if p.shared != nil {
+		if err = p.prepareBlueprint(ctx, cfg, c0); err != nil {
+			return err
+		}
+		return p.stageTemplateMemory(ctx, spec.RuntimeRoot, cap)
+	}
+
 	base := sandbox.DefaultBaseDir(spec.BaseRoot, spec.PathID)
 	if err = os.MkdirAll(base, 0700); err != nil {
 		return err
@@ -232,6 +248,9 @@ func (p *PreparedSources) stageForSlot(ctx context.Context, spec sandbox.Runtime
 	opts.checkpointPlan = plan.disk
 	opts.checkpointOwner = owner
 	opts.borrowedDiskSource = p.sandbox
+	// StageFiles and the authenticated source bind this private capability.
+	// Preflight borrows its validated size; reconstruction takes it exactly once.
+	opts.stagedImage = p.image
 	trace("disk_plan")
 	if err = preflightRestoreDiskGraphUncached(ctx, cfg, opts, p.sandbox.RelativeDir, p.key); err != nil {
 		return err
@@ -468,6 +487,13 @@ func (p *PreparedSources) adoptSlotDisksChecked(cfg *config.SandboxConfig, bases
 }
 
 func (p *PreparedSources) slotRuntimeBinding(ctx context.Context, configured, required string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if p != nil && p.taken && !p.closed && p.sharedAccessOwned && p.shared != nil && p.shared.runtimeBinding.matches(configured, required) {
+		return p.shared.runtimeBinding.path, nil
+	}
+
 	if p != nil && p.taken && p.slotPlan != nil && p.slotPlan.configuredRuntime == configured && p.sandbox.Root.Portable.Boot.Runtime == required {
 		return p.slotPlan.runtimePath, nil
 	}
@@ -522,5 +548,6 @@ func (p *PreparedSources) takeSlotBackends(ctx context.Context, cache *diffstore
 		}
 	}
 	plan.transferred = true
+
 	return plan.backends, plan.cleanup, true, nil
 }

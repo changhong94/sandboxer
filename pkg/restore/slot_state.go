@@ -196,6 +196,10 @@ func (s *slotStateFiles) preparePortable(c0 *config.PortableSandboxConfig) error
 	return nil
 }
 func (p *PreparedSources) publishPortable(runDir string, c0 *config.PortableSandboxConfig) (bool, error) {
+	if p != nil && p.taken && !p.closed && p.sharedAccessOwned && p.shared != nil && p.shared.portable != nil && p.slotPlan == nil {
+		return p.shared.portable.PublishMatching(runDir, c0)
+	}
+
 	if p == nil || !p.taken || p.slotPlan == nil || !p.slotPlan.adopted || p.slotPlan.stateFiles == nil {
 		return false, nil
 	}

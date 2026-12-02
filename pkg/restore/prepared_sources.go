@@ -20,27 +20,39 @@ import (
 // Close joins all reads before releasing their storage; the launcher owns it
 // until Run has finished, including on cancellation or a rejected final config.
 type PreparedSources struct {
-	stageReceipt *slotReceipt
-	slotPlan     *slotRestorePlan
-	stageFiles   map[string]StageFileVersion
-	image        *preparedImage
-	network      *forkNetworkRewrite
-	networkMAC   string
-	opts         Options
-	key          [32]byte
-	storage      *artifact.ProcessStorage
-	cancel       context.CancelFunc
-	done         chan struct{}
-	root         *openedRootSnapshot
-	snapshot     *snapshotfile.Root
-	memory       *snapshot.Config
-	sandbox      *openedSandboxSource
-	err          error
-	taken        bool
-	closed       bool
+	shared            *sharedCandidate
+	sharedRelease     func()
+	sharedAccessOwned bool
+	blankSlot         *slotBlanks
+	metadataCleanup   func()
+	stageReceipt      *slotReceipt
+	slotPlan          *slotRestorePlan
+	stageFiles        map[string]StageFileVersion
+	image             *preparedImage
+	network           *forkNetworkRewrite
+	networkMAC        string
+	opts              Options
+	key               [32]byte
+	storage           *artifact.ProcessStorage
+	cancel            context.CancelFunc
+	done              chan struct{}
+	root              *openedRootSnapshot
+	snapshot          *snapshotfile.Root
+	memory            *snapshot.Config
+	sandbox           *openedSandboxSource
+	err               error
+	taken             bool
+	keepSourceReaders bool
+	closed            bool
 }
 
 func PrepareSources(ctx context.Context, opts Options, networkMAC ...string) (*PreparedSources, error) {
+	if len(opts.CandidateVersions) != 0 && sharedCandidateReferences(opts) {
+		return prepareSharedSources(ctx, opts, networkMAC...)
+	}
+	return prepareSourcesDirect(ctx, opts, networkMAC...)
+}
+func prepareSourcesDirect(ctx context.Context, opts Options, networkMAC ...string) (*PreparedSources, error) {
 	if opts.SnapshotPath == "" || opts.SnapshotManifestKey != "" {
 		return nil, errors.New("prepared sources require a local snapshot")
 	}
@@ -101,7 +113,9 @@ func (p *PreparedSources) Close() {
 	p.cancel()
 	<-p.done
 	_ = p.WaitSlotDurable()
-	p.image.close()
+	if p.shared == nil {
+		p.image.close()
+	}
 	if p.network != nil {
 		p.network.Wait()
 	}
@@ -124,7 +138,7 @@ func (p *PreparedSources) Close() {
 			log.Printf("slot stage cleanup failed: %v", err)
 		}
 	}
-	if !p.taken {
+	if (!p.taken || p.keepSourceReaders) && (p.shared == nil || p.sharedAccessOwned) {
 		if p.sandbox != nil {
 			_ = p.sandbox.Root.Close()
 		}
@@ -134,12 +148,36 @@ func (p *PreparedSources) Close() {
 			_ = p.root.stream.Close()
 		}
 	}
+	if p.metadataCleanup != nil {
+		p.metadataCleanup()
+	}
+	if p.blankSlot != nil {
+		if err := p.blankSlot.release(); err != nil {
+			log.Printf("blank slot close: %v", err)
+		}
+	}
+	if p.sharedRelease != nil {
+		p.sharedRelease()
+	}
 	_ = p.storage.Close()
 	clear(p.key[:])
 	p.closed = true
 }
 
 func (p *PreparedSources) take(opts Options) (bool, error) {
+	ok, err := p.claimPlan(opts)
+	if err != nil || !ok {
+		return ok, err
+	}
+	p.root.opts = opts.withBundleFetcher(p.root.opts.Fetcher)
+	p.sandbox.opts = opts.withBundleFetcher(p.sandbox.opts.Fetcher)
+	p.keepSourceReaders = false
+	return true, nil
+}
+
+// claimPlan validates scope and durability without transferring source readers.
+// Close retains responsibility for readers until take transfers them.
+func (p *PreparedSources) claimPlan(opts Options) (bool, error) {
 	if p == nil {
 		return false, nil
 	}
@@ -157,8 +195,7 @@ func (p *PreparedSources) take(opts Options) (bool, error) {
 	if err := p.WaitSlotDurable(); err != nil {
 		return true, err
 	}
-	p.root.opts = opts.withBundleFetcher(p.root.opts.Fetcher)
-	p.sandbox.opts = opts.withBundleFetcher(p.sandbox.opts.Fetcher)
+	p.keepSourceReaders = true
 	p.taken = true
 	return true, nil
 }

@@ -140,3 +140,15 @@ func (p *forkNetworkRewrite) Wait() {
 		<-p.done
 	}
 }
+
+// Validate the authenticated candidate once, without retaining a full private
+// snapshot per unclaimed slot. Claim still performs the ordinary MAC/TAP lease
+// checks and rewrites its own bytes before the network gate can open.
+func validateCandidateNetwork(config, state []byte, mac string) error {
+	p := startForkNetworkRewrite(config, state, mac)
+	if p == nil {
+		return nil
+	} // Preserve the existing no-network preparation path.
+	p.Wait()
+	return p.err
+}

@@ -129,6 +129,7 @@ func BuildSourceWithDirty(memory sparse.Source, configJSON, stateJSON, snapshotC
 // later when the caller applies the strict schema, but every ZIP/JSON/size
 // error is already returned here before run-directory or VM side effects.
 func Open(ctx context.Context, stream fetch.Stream) (*Root, error) {
+
 	if stream == nil {
 		return nil, errors.New("snapshot: nil logical stream")
 	}

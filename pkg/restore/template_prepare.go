@@ -41,7 +41,7 @@ func (p *PreparedSources) stageTemplateMemory(ctx context.Context, root string, 
 	}
 	fingerprint := sha256.Sum256(p.key[:])
 	started := time.Now()
-	ok, release, err := prepareTemplateMemoryLease(ctx, root, dir, fmt.Sprintf("%s:%x:%d", p.opts.SnapshotRef, fingerprint, size), source, size, templateMemoryBudget, os.Getenv("KUASAR_TEMPLATE_MEMORY_CACHE_DIR"))
+	ok, release, err := prepareTemplateMemoryLease(context.WithValue(ctx, templatePreparationOnly{}, true), root, dir, fmt.Sprintf("%s:%x:%d", p.opts.SnapshotRef, fingerprint, size), source, size, templateMemoryBudget, os.Getenv("KUASAR_TEMPLATE_MEMORY_CACHE_DIR"))
 	defer release()
 	if err == nil && ok && os.Getenv("KUASAR_TEMPLATE_MEMORY_CACHE_DIR") != "" {
 		if want, found := p.stageFiles[filepath.Clean(p.opts.SnapshotPath)]; found {

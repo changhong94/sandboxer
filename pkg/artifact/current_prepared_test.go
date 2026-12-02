@@ -103,3 +103,68 @@ func TestPreparedCurrentDependencyUnlocatedFallback(t *testing.T) {
 		t.Fatal("unlocated dependency must retain ordinary path")
 	}
 }
+
+func TestCandidateDependencyBinding(t *testing.T) {
+	f := newDiffCheckpointFixture(t)
+	s, err := NewProcessStorage(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ref, _ := manifest.ParseRef(f.ref)
+	ref.Location = "candidate"
+	cfg := &config.PortableSandboxConfig{}
+	cfg.Boot.Root.Base = ref.String()
+	locations := config.RefLocations{"candidate": f.dir}
+	proof, err := s.PrepareCandidateCurrentDependencies(context.Background(), cfg, locations, f.dir)
+	if err != nil || len(proof.files) != 1 {
+		t.Fatalf("prepare: %v", err)
+	}
+	// The shared proof must bind independently, without mutating another owner.
+	a, _ := diffstore.LockDirectory(t.TempDir())
+	defer a.Close()
+	b, _ := diffstore.LockDirectory(t.TempDir())
+	defer b.Close()
+	borrowed := s.Borrow()
+	defer borrowed.Close()
+	pa, err := borrowed.BindCurrentDependencies(proof, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pb, err := borrowed.BindCurrentDependencies(proof, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, _ := locations.ResolveFile(ref, f.dir)
+	for _, pair := range []struct {
+		p *PreparedCurrentDependencies
+		o *diffstore.DirectoryOwner
+	}{{pa, a}, {pb, b}} {
+		_, ok, err := borrowed.preparedCurrentPath(WithPreparedCurrentDependencies(context.Background(), pair.p), pair.o, path, ref, ref.String(), locations)
+		if err != nil || !ok {
+			t.Fatalf("shared proof rejected: %v", err)
+		}
+	}
+	if _, _, err := borrowed.preparedCurrentPath(WithPreparedCurrentDependencies(context.Background(), pa), b, path, ref, ref.String(), locations); err == nil {
+		t.Fatal("cross-owner reuse accepted")
+	}
+	other, _ := NewProcessStorage(nil)
+	defer other.Close()
+	if _, err := other.BindCurrentDependencies(proof, a); err == nil {
+		t.Fatal("cross-scope binding accepted")
+	}
+	a.Close()
+	if _, err := borrowed.BindCurrentDependencies(proof, a); err == nil {
+		t.Fatal("retired owner accepted")
+	}
+	// A valid proof cannot hide an updated dependency after owner binding.
+	file, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file.WriteAt([]byte("bad"), 0)
+	file.Close()
+	if _, _, err := borrowed.preparedCurrentPath(WithPreparedCurrentDependencies(context.Background(), pb), b, path, ref, ref.String(), locations); err == nil {
+		t.Fatal("mutated dependency accepted")
+	}
+}

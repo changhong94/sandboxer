@@ -1,7 +1,11 @@
 package restore
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"io"
+	"os"
 	"testing"
 	"time"
 )
@@ -118,5 +122,52 @@ func TestDisabledRestoreReadaheadDoesNotAcquireSource(t *testing.T) {
 	source.startRestoreReadahead(context.Background(), func(string, ...any) { t.Fatal("unexpected worker") })
 	if source.restoreObserved || source.residencyDone != nil {
 		t.Fatal("disabled hint acquired a source")
+	}
+}
+
+func TestTemplateReadaheadCompletesReadAndHonorsCancellation(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "ram")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.Write(bytes.Repeat([]byte{0x91}, 4096)); err != nil {
+		t.Fatal(err)
+	}
+	key, _, err := templateResidencyKey(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := &templateResidencyState{ranges: []templateResidentRange{{0, 4096}}}
+	templateResidency.Lock()
+	templateResidency.entries[key] = state
+	templateResidency.Unlock()
+	defer func() { templateResidency.Lock(); delete(templateResidency.entries, key); templateResidency.Unlock() }()
+	if err := warmObservedTemplatePages(context.Background(), f); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := warmObservedTemplatePages(ctx, f); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	// Unlike a hint, completion must report a range which cannot be read fully.
+	state.ranges = []templateResidentRange{{4096, 4096}}
+	if err := warmObservedTemplatePages(context.Background(), f); !errors.Is(err, io.EOF) {
+		t.Fatal(err)
+	}
+}
+
+func TestTemplateReadScratchRetentionIsBounded(t *testing.T) {
+	if cap(templateReadScratch) != 1 {
+		t.Fatal("unbounded retained scratch")
+	}
+	select {
+	case scratch := <-templateReadScratch:
+		if !bytes.Equal(scratch[:], make([]byte, len(scratch))) {
+			t.Fatal("retained template plaintext")
+		}
+		templateReadScratch <- scratch
+	default:
 	}
 }

@@ -103,3 +103,30 @@ func TestPreparedNetworkRewriteRequiresActualIdentity(t *testing.T) {
 		t.Fatal("missing NIC accepted")
 	}
 }
+
+func TestCandidateNetworkValidationAndIndependentClaim(t *testing.T) {
+	cfg := []byte(`{"net":[{"id":"_net0","tap":"parent0","mac":"02:00:00:00:00:01"}]}`)
+	state := []byte(`{"snapshots":{"_net0":{"snapshots":{},"snapshot_data":{"state":"{\"config\":{\"mac\":[2,0,0,0,0,1]}}"}}}}`)
+	before := append([]byte(nil), state...)
+	if err := validateCandidateNetwork(cfg, state, "02:00:00:00:00:02"); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateCandidateNetwork(cfg, []byte(`{"snapshots":{}}`), "02:00:00:00:00:02"); err == nil {
+		t.Fatal("missing NIC passed candidate preflight")
+	}
+	_, a, err := rewriteForkNetwork(cfg, state, "child-a", "02:00:00:00:00:02", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, b, err := rewriteForkNetwork(cfg, state, "child-b", "02:00:00:00:00:03", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(a, b) || !bytes.Equal(state, before) {
+		t.Fatal("candidate or private state was shared mutably")
+	}
+	a[0] = 'X'
+	if b[0] != '{' || state[0] != '{' {
+		t.Fatal("claims alias immutable source")
+	}
+}

@@ -14,6 +14,9 @@ import (
 // createFreshDiff owns claim/template/temp resources from acquisition through
 // atomic publication. Only format initialization differs between backends.
 func createFreshDiff(path string, init DiffInit, options diskOptions) (*freshDiffInit, error) {
+	if init.Reserved != nil {
+		return init.Reserved.bind(path, init, options)
+	}
 	if init.Template == nil {
 		if err := validateDiffLogicalSize(init.CreateSize); err != nil {
 			return nil, err

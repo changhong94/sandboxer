@@ -64,7 +64,7 @@ type slotCatalogSource struct {
 
 // Start only authenticated immutable reads. No runtime directory, writable disk,
 // TAP or guest state is installed until KVM preparation and normal StageForSlot.
-func prepareFirstSlotSource(ctx context.Context, d restore.StagedCatalog, mac string) slotCatalogSource {
+func prepareFirstSlotSource(ctx context.Context, d restore.StagedCatalog, mac string, candidateCount int) slotCatalogSource {
 	raw, err := hex.DecodeString(d.Key)
 	if err != nil || len(raw) != 32 {
 		clear(raw)
@@ -73,7 +73,7 @@ func prepareFirstSlotSource(ctx context.Context, d restore.StagedCatalog, mac st
 	var key [32]byte
 	copy(key[:], raw)
 	clear(raw)
-	source, closeSource, err := prepareAssignedSourcesUsing(ctx, preparedSourceRequest{Ref: d.Ref, SandboxHint: d.SandboxHint, Locations: d.Locations, ManifestConfig: d.ManifestConfig}, nil, func() ([32]byte, error) { return key, nil }, mac)
+	source, closeSource, err := prepareAssignedSourcesUsing(ctx, preparedSourceRequest{Ref: d.Ref, SandboxHint: d.SandboxHint, Locations: d.Locations, ManifestConfig: d.ManifestConfig, stageFiles: d.Files, shareCandidates: candidateCount > 1}, nil, func() ([32]byte, error) { return key, nil }, mac)
 	clear(key[:])
 	return slotCatalogSource{source, closeSource, err}
 }
@@ -106,7 +106,7 @@ func prepareSlotCatalogValuesWithFirst(ctx context.Context, descriptors []restor
 	started := time.Now()
 	prepare := func(i int) slotCatalogSource {
 		d := &descriptors[i]
-		source, closeSource, err := prepareAssignedSourcesUsing(ctx, preparedSourceRequest{Ref: d.Ref, SandboxHint: d.SandboxHint, Locations: d.Locations, ManifestConfig: d.ManifestConfig}, nil, func() ([32]byte, error) { return keys[i], nil }, runtime.PreparedNetworkMAC())
+		source, closeSource, err := prepareAssignedSourcesUsing(ctx, preparedSourceRequest{Ref: d.Ref, SandboxHint: d.SandboxHint, Locations: d.Locations, ManifestConfig: d.ManifestConfig, stageFiles: d.Files, shareCandidates: len(descriptors) > 1}, nil, func() ([32]byte, error) { return keys[i], nil }, runtime.PreparedNetworkMAC())
 		clear(keys[i][:])
 		return slotCatalogSource{source, closeSource, err}
 	}
@@ -155,6 +155,18 @@ func prepareSlotCatalogValuesWithFirst(ctx context.Context, descriptors []restor
 		entries = append(entries, slotCatalogEntry{source: source, close: once})
 	}
 	// Do not advertise the generic slot until every retained catalog is durable.
+	if len(entries) > 0 {
+		var sources []*restore.PreparedSources
+		for _, entry := range entries {
+			sources = append(sources, entry.source)
+		}
+		if err := restore.PrepareSlotBlanks(ctx, spec, sources); err != nil {
+			for _, entry := range entries {
+				entry.close()
+			}
+			return nil, err
+		}
+	}
 	// Close joins the same operation on failure; no writer/receipt can be recycled
 	// while its fsync is still in flight.
 	for _, entry := range entries {
@@ -165,6 +177,15 @@ func prepareSlotCatalogValuesWithFirst(ctx context.Context, descriptors []restor
 			return nil, err
 		}
 	}
+
+	// A prepared slot must cover the whole authenticated catalog.
+	if len(entries) != len(descriptors) {
+		for _, owned := range entries {
+			owned.close()
+		}
+		return nil, errors.New("incomplete candidate coverage")
+	}
+	log.Printf("CATALOG_COVERAGE run=%s ready=%d requested=%d", spec.PathID, len(entries), len(descriptors))
 	if os.Getenv("KUASAR_POOL_TRACE") == "1" {
 		log.Printf("slot catalogs ready count=%d requested=%d duration=%s", len(entries), len(descriptors), time.Since(started))
 	}
