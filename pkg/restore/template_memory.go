@@ -75,6 +75,14 @@ func prepareTemplateMemoryBudget(ctx context.Context, root, stateDir, identity s
 
 func prepareTemplateMemoryLease(ctx context.Context, root, stateDir, identity string, source uffd.SnapshotReader, size, budget uint64, diskRoot string) (bool, func(), error) {
 	release := func() {}
+	var err error
+	budget, err = configuredTemplateBudget(budget)
+	if err != nil {
+		return false, release, err
+	}
+	if budget == 0 {
+		return false, release, nil
+	}
 	ok, err := prepareTemplateMemoryStorage(ctx, root, stateDir, identity, source, size, budget, diskRoot, &release)
 	return ok, release, err
 }
@@ -135,6 +143,9 @@ func prepareTemplateMemoryStorage(ctx context.Context, root, stateDir, identity 
 		return true, nil
 	}
 	lookup, _ := ctx.Value(templateLookupOnly{}).(bool)
+	if os.Getenv("KUASAR_TEMPLATE_CACHE_DEMAND_PREPARE") == "1" {
+		lookup = false
+	}
 	started := time.Now()
 	var queued, fileWait, scan, copyTime, syncTime time.Duration
 	result := "fallback"
@@ -195,6 +206,9 @@ func prepareTemplateMemoryStorage(ctx context.Context, root, stateDir, identity 
 			return false, fmt.Errorf("invalid cached template memory")
 		}
 		result = "hit"
+		if err := touchTemplateUsage(path, !background); err != nil {
+			return false, err
+		}
 		return link(path)
 	} else if !os.IsNotExist(err) {
 		return false, err
@@ -228,6 +242,7 @@ func prepareTemplateMemoryStorage(ctx context.Context, root, stateDir, identity 
 		path     string
 		bytes    uint64
 		modified time.Time
+		usage    templateUsage
 		links    uint64
 	}
 	var files []cached
@@ -254,12 +269,25 @@ func prepareTemplateMemoryStorage(ctx context.Context, root, stateDir, identity 
 		}
 		n := uint64(stat.Blocks) * 512
 		used += n
-		files = append(files, cached{filepath.Join(dir, e.Name()), n, i.ModTime(), uint64(stat.Nlink)})
+		usage, err := readTemplateUsage(filepath.Join(dir, e.Name()), i.ModTime())
+		if err != nil {
+			return false, err
+		}
+		files = append(files, cached{path: filepath.Join(dir, e.Name()), bytes: n, modified: i.ModTime(), links: uint64(stat.Nlink), usage: usage})
 	}
 	if background, _ := ctx.Value(templatePreparationOnly{}).(bool); background && used+dataBytes > budget {
 		return false, nil
 	}
-	sort.Slice(files, func(i, j int) bool { return files[i].modified.Before(files[j].modified) })
+	// LFU, then FIFO among equally used entries. Active leases remain ineligible.
+	sort.Slice(files, func(i, j int) bool {
+		if files[i].usage.Uses != files[j].usage.Uses {
+			return files[i].usage.Uses < files[j].usage.Uses
+		}
+		if files[i].usage.Added != files[j].usage.Added {
+			return files[i].usage.Added < files[j].usage.Added
+		}
+		return files[i].path < files[j].path
+	})
 	for _, f := range files {
 		if used+dataBytes <= budget {
 			break
@@ -290,6 +318,7 @@ func prepareTemplateMemoryStorage(ctx context.Context, root, stateDir, identity 
 		if err != nil {
 			return false, err
 		}
+		_ = os.Remove(f.path + ".usage")
 		used -= f.bytes
 	}
 	if used+dataBytes > budget {
@@ -339,6 +368,14 @@ func prepareTemplateMemoryStorage(ctx context.Context, root, stateDir, identity 
 		}
 		off = end
 	}
+	// Filesystem allocation may round sparse extents beyond their payload.
+	var allocated unix.Stat_t
+	if err := unix.Fstat(int(file.Fd()), &allocated); err != nil {
+		return false, err
+	}
+	if uint64(allocated.Blocks)*512 > budget-used {
+		return false, nil
+	}
 	copyTime = time.Since(copyStarted)
 	syncStarted := time.Now()
 	if err := file.Chmod(0400); err != nil {
@@ -364,5 +401,8 @@ func prepareTemplateMemoryStorage(ctx context.Context, root, stateDir, identity 
 	}
 	syncTime = time.Since(syncStarted)
 	result = "built"
+	if err := touchTemplateUsage(path, !background); err != nil {
+		return false, err
+	}
 	return link(path)
 }

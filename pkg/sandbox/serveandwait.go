@@ -189,6 +189,10 @@ type VMParams struct {
 	BuildCmd  func(CmdEnv) (cmd *exec.Cmd, cleanup func(), err error)
 	PostSpawn func(PostSpawnCtx) error
 
+	// AwaitStartupDurability joins deferred startup publication before capture.
+	// Exec may run earlier; snapshot/export success must never bypass this fence.
+	AwaitStartupDurability func() error
+
 	// NotifyReadiness is optional. ReadyOnAppStarted selects the cold-start
 	// barrier; restore instead calls PostSpawnCtx.NotifyReady explicitly after
 	// its restore ACK and host-side MUX establishment.
@@ -887,6 +891,11 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 			return ctl.Response{SandboxID: p.SandboxID, Usage: body}, err
 		},
 		SnapshotHandler: func(req ctl.Request) (ctl.Response, error) {
+			if p.AwaitStartupDurability != nil {
+				if err := p.AwaitStartupDurability(); err != nil {
+					return ctl.Response{}, fmt.Errorf("startup durability: %w", err)
+				}
+			}
 			if p.owner != nil {
 				if err := p.owner.requireRunning(); err != nil {
 					return ctl.Response{}, err
@@ -895,6 +904,11 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 			return snapHandler.handle(req, cgroupPath, chExited)
 		},
 		ExportHandler: func(req ctl.Request) (ctl.Response, error) {
+			if p.AwaitStartupDurability != nil {
+				if err := p.AwaitStartupDurability(); err != nil {
+					return ctl.Response{}, fmt.Errorf("startup durability: %w", err)
+				}
+			}
 			if p.owner != nil {
 				if err := p.owner.requireRunning(); err != nil {
 					return ctl.Response{}, err
@@ -966,6 +980,11 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 		}
 		r.stats = func() (ctl.Response, error) { return ctlSrv.ResourceStatsHandler(ctl.Request{}) }
 		r.snapshot = func(ctx context.Context, req ctl.Request) (ctl.Response, error) {
+			if p.AwaitStartupDurability != nil {
+				if err := p.AwaitStartupDurability(); err != nil {
+					return ctl.Response{}, fmt.Errorf("startup durability: %w", err)
+				}
+			}
 			op, cancel := context.WithCancel(ctx)
 			stop := context.AfterFunc(backendCtx, cancel)
 			defer cancel()
@@ -973,6 +992,11 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 			return snapHandler.handleContext(op, req, cgroupPath, chExited)
 		}
 		r.export = func(ctx context.Context, req ctl.Request) (ctl.Response, error) {
+			if p.AwaitStartupDurability != nil {
+				if err := p.AwaitStartupDurability(); err != nil {
+					return ctl.Response{}, fmt.Errorf("startup durability: %w", err)
+				}
+			}
 			op, cancel := context.WithCancel(ctx)
 			stop := context.AfterFunc(backendCtx, cancel)
 			defer cancel()

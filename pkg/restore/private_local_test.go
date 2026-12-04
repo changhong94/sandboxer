@@ -277,3 +277,52 @@ func TestInlineDeltaEligibility(t *testing.T) {
 		}
 	}
 }
+
+func TestEagerDeltaExperimentBound(t *testing.T) {
+	p := &privateLocalPlan{missing: [][2]uint64{{0, 32 << 20}}}
+	t.Setenv("KUASAR_PRIVATE_EAGER_DELTA", "")
+	if p.inlineDelta() {
+		t.Fatal("default limit changed")
+	}
+	t.Setenv("KUASAR_PRIVATE_EAGER_DELTA", "1")
+	if !p.inlineDelta() {
+		t.Fatal("bounded eager delta rejected")
+	}
+	p.missing = [][2]uint64{{0, (64 << 20) + 4096}}
+	if p.inlineDelta() {
+		t.Fatal("oversized eager delta accepted")
+	}
+}
+
+func TestSmallPrivateDeltaSelection(t *testing.T) {
+	ranges := [][2]uint64{{0, 4096}, {4096, 128 << 10}, {1 << 20, 64 << 10}, {3, 4096}, {2 << 20, 0}}
+	got := smallPrivateDelta(ranges)
+	if len(got) != 2 || got[0] != ranges[0] || got[1] != ranges[2] {
+		t.Fatalf("unexpected selection: %v", got)
+	}
+	var many [][2]uint64
+	for i := uint64(0); i < 200; i++ {
+		many = append(many, [2]uint64{i * 65536, 65536})
+	}
+	if len(smallPrivateDelta(many)) != 128 {
+		t.Fatal("budget not enforced")
+	}
+}
+
+func TestRecordedPrivateDeltaIntersection(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hint.json")
+	t.Setenv("KUASAR_RESIDENCY_HINT", path)
+	if err := os.WriteFile(path, []byte(`{"present_ranges":[[4096,8192]]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := recordedPrivateDelta([][2]uint64{{0, 8192}, {16384, 4096}})
+	if err != nil || len(got) != 1 || got[0] != [2]uint64{4096, 4096} {
+		t.Fatalf("intersection %v %v", got, err)
+	}
+	if err := os.WriteFile(path, []byte(`{"present_ranges":[[1,4096]]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := recordedPrivateDelta([][2]uint64{{0, 8192}}); err == nil {
+		t.Fatal("unaligned hint accepted")
+	}
+}

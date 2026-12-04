@@ -37,6 +37,13 @@ func cachedComparisonMemory(ctx context.Context, root, diskRoot, identity string
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	budget, err := configuredTemplateBudget(templateMemoryBudget)
+	if err != nil {
+		return nil, err
+	}
+	if budget == 0 {
+		return nil, nil
+	}
 	dir := filepath.Join(root, "template-memory-cache-v1")
 	if diskRoot != "" {
 		dir = diskRoot
@@ -45,7 +52,21 @@ func cachedComparisonMemory(ctx context.Context, root, diskRoot, identity string
 	path := filepath.Join(dir, hex.EncodeToString(sum[:])+".ram")
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if os.IsNotExist(err) {
-		return nil, nil
+		alias, aliasErr := readTemplateAlias(dir, hex.EncodeToString(sum[:]))
+		if os.IsNotExist(aliasErr) {
+			return nil, nil
+		}
+		if aliasErr != nil {
+			return nil, aliasErr
+		}
+		if alias == "" {
+			return nil, nil
+		}
+		path = alias
+		fd, err = unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -62,6 +83,13 @@ func cachedComparisonMemory(ctx context.Context, root, diskRoot, identity string
 	} else if err != nil {
 		return nil, err
 	}
+	var owner unix.Stat_t
+	if err := unix.Fstat(fd, &owner); err != nil {
+		return nil, err
+	}
+	if owner.Uid != uint32(os.Geteuid()) {
+		return nil, fmt.Errorf("template comparison owner mismatch")
+	}
 	st, err := f.Stat()
 	if err != nil {
 		return nil, err
@@ -75,6 +103,9 @@ func cachedComparisonMemory(ctx context.Context, root, diskRoot, identity string
 	}
 	src, err := sparse.NewSource(f, size, holes)
 	if err != nil {
+		return nil, err
+	}
+	if err := touchTemplateUsage(path, true); err != nil {
 		return nil, err
 	}
 	keep = true

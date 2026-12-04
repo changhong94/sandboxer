@@ -184,9 +184,15 @@ func (p *privateLocalPlan) inlineDelta() bool {
 	if p == nil || len(p.missing) == 0 {
 		return false
 	}
+	// Experimental bounded eager restore: stream differences directly into private RAM.
+	// No snapshot-specific RAM cache; default remains unchanged.
+	limit := uint64(16 << 20)
+	if os.Getenv("KUASAR_PRIVATE_EAGER_DELTA") == "1" {
+		limit = 64 << 20
+	}
 	var size uint64
 	for _, e := range p.missing {
-		if e[0]%4096 != 0 || e[1]%4096 != 0 || e[1] > (16<<20)-size {
+		if e[0]%4096 != 0 || e[1]%4096 != 0 || e[1] > limit-size {
 			return false
 		}
 		size += e[1]

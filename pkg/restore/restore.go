@@ -303,6 +303,41 @@ func Run(ctx context.Context, opts Options) (code int, retErr error) {
 	}
 
 	markRestore("snapshot_decode")
+	var sourcePrefill *sourcePrefillTask
+	// Preserve the existing transient-RAM gate even if source loading starts
+	// before the later memory plan. Do not let queued claims accumulate caches.
+	releaseRAMStartup := func() {}
+	ramStartupAcquired := false
+	defer func() {
+		sourcePrefill.stop()
+		if releaseRAMStartup != nil {
+			releaseRAMStartup()
+		}
+	}()
+	prefillMode := os.Getenv("KUASAR_SOURCE_PREFILL_OVERLAP")
+	sourceLogID := opts.SandboxID
+	sourcePrefillRef := opts.SnapshotRef
+	if sourcePrefillRef == "" && opts.SnapshotManifestKey != "" {
+		sourcePrefillRef = "manifest://" + opts.SnapshotManifestKey
+	}
+	startEarlySource := func() error {
+		if _, local := root.stream.(*artifact.OpenedFile); local {
+			return nil
+		}
+		if !ramStartupAcquired && opts.PreparedSources != nil && opts.PreparedSources.shared != nil {
+			var gateErr error
+			releaseRAMStartup, gateErr = acquireRAMStartup(ctx)
+			if gateErr != nil {
+				return gateErr
+			}
+			ramStartupAcquired = true
+		}
+		var startErr error
+		sourcePrefill, startErr = startSourcePrefillTask(ctx, root.stream, func(format string, args ...any) {
+			log.Printf("[sandbox-ctl run --restore sid="+sourceLogID+"] "+format, args...)
+		}, sourcePrefillRef)
+		return startErr
+	}
 	var sandboxSource *openedSandboxSource
 	if preparedSources {
 		sandboxSource = opts.PreparedSources.sandbox
@@ -551,6 +586,16 @@ func Run(ctx context.Context, opts Options) (code int, retErr error) {
 		}
 	}()
 
+	// The authenticated root and every parent have been validated. Source-only
+	// loading may overlap the remaining read-only preflight; failure still joins
+	// the original Ready barrier. No vCPU, private page or network is released.
+	if privateRAM && len(parentMemoryLayers) > 0 && os.Getenv("KUASAR_SOURCE_PREFILL_EARLY") == "1" && (prefillMode == "kvm" || prefillMode == "guest") && sourcePrefill == nil {
+		err = startEarlySource()
+		if err != nil {
+			return -1, err
+		}
+	}
+
 	for _, layer := range parentMemoryLayers {
 		if cached, ok := layer.(*templateComparison); ok {
 			cached.startRestoreReadahead(ctx, logf)
@@ -736,6 +781,9 @@ func Run(ctx context.Context, opts Options) (code int, retErr error) {
 			if cacheErr != nil {
 				return -1, cacheErr
 			}
+			if os.Getenv("CH_FORK_TIMING") != "" {
+				log.Printf("[parent RAM lookup] layer=%d hit=%t", i, cached != nil)
+			}
 			if cached != nil {
 				defer cached.Close()
 				memLayers[i+1] = cached
@@ -759,6 +807,27 @@ func Run(ctx context.Context, opts Options) (code int, retErr error) {
 		fingerprint := sha256.Sum256(key[:])
 		clear(key[:])
 		allowed := append([]string{selfRef}, memoryConfig.FromRefs...)
+		memoryBinding.PublishedMemoryRef = func(ctx context.Context, from, to string) error {
+			known := false
+			for _, ref := range allowed {
+				if ref == from {
+					known = true
+					break
+				}
+			}
+			if !known {
+				return errors.New("published memory source is outside restore provenance")
+			}
+			published, err := manifest.ParseRef(to)
+			if err != nil {
+				return err
+			}
+			if published.Scheme != manifest.RefSchemeManifest {
+				return errors.New("published memory target must be a Manifest")
+			}
+			return publishTemplateAlias(ctx, opts.RuntimeRoot, os.Getenv("KUASAR_TEMPLATE_MEMORY_CACHE_DIR"),
+				fmt.Sprintf("%s:%x:%d", from, fingerprint, capBytes), fmt.Sprintf("%s:%x:%d", to, fingerprint, capBytes), capBytes)
+		}
 		memoryBinding.ComparisonMemory = func(ctx context.Context, ref string, size uint64) (fetch.Stream, error) {
 			for _, known := range allowed {
 				if known == ref {
@@ -808,22 +877,62 @@ func Run(ctx context.Context, opts Options) (code int, retErr error) {
 	// catalog miss uses demand paging instead of expanding a whole carrier.
 	// Slot preparation/refill remains parallel; only the transient restore
 	// working set is admitted here. Release at guest ACK, never at VM deletion.
-	releaseRAMStartup := func() {}
-	if privateRAM && !templateMemory && opts.PreparedSources != nil && opts.PreparedSources.shared != nil {
+	if privateRAM && !templateMemory && !ramStartupAcquired && opts.PreparedSources != nil && opts.PreparedSources.shared != nil {
 		started := time.Now()
 		releaseRAMStartup, err = acquireRAMStartup(ctx)
 		if err != nil {
 			return -1, err
 		}
-		defer releaseRAMStartup() // Covers every setup failure before PostSpawn.
+		ramStartupAcquired = true
 		logf("RAM startup admission wait=%s", time.Since(started))
 	}
 	if privateRAM && !templateMemory {
-		closePager, err := startPrivatePager(ctx, stateDir, source, capBytes)
+		local, err := planPrivateLocal(source, capBytes)
 		if err != nil {
 			return -1, err
 		}
-		defer closePager()
+		// Experimental, explicit preparation/lookup split; default unchanged.
+		mode := os.Getenv("KUASAR_PREPARED_SNAPSHOT_DELTA")
+		if (mode == "prepare" || mode == "reuse") && opts.CustomerKeyFn != nil && opts.SnapshotRef != "" {
+			ref, parseErr := manifest.ParseRef(opts.SnapshotRef)
+			if parseErr != nil {
+				return -1, parseErr
+			}
+			if ref.Scheme == manifest.RefSchemeManifest || ref.Digest != "" {
+				key, keyErr := opts.CustomerKeyFn()
+				if keyErr != nil {
+					return -1, keyErr
+				}
+				identity := fmt.Sprintf("%s:%x:%d", opts.SnapshotRef, sha256.Sum256(key[:]), capBytes)
+				clear(key[:])
+				started := time.Now()
+				var release func()
+				local, release, err = prepareDeltaPlan(ctx, opts.RuntimeRoot, os.Getenv("KUASAR_TEMPLATE_MEMORY_CACHE_DIR"), identity, source, capBytes, templateMemoryBudget, local, mode == "prepare")
+				if err != nil {
+					return -1, err
+				}
+				defer release()
+				logf("prepared snapshot delta mode=%s mapped=%t preparation=%s", mode, local != nil && len(local.missing) == 0, time.Since(started))
+			}
+		}
+		if sourcePrefill == nil {
+			sourcePrefill, err = startSourcePrefillTask(ctx, root.stream, logf, sourcePrefillRef)
+			if err != nil {
+				return -1, err
+			}
+		}
+		closePager, err := startPrivatePagerPlan(ctx, stateDir, source, capBytes, local)
+		if err != nil {
+			return -1, err
+		}
+		defer func() {
+			// A pager reader may be waiting on a source-prefill flight. Cancel
+			// that flight before joining pager workers during failed restore.
+			if sourcePrefill != nil {
+				sourcePrefill.cancel()
+			}
+			closePager()
+		}()
 	}
 	logf("snapshot source: %d memory layer(s)", len(memLayers))
 	prefetch := startMemoryPrefetch(ctx, prefetchMode, opts.SnapshotManifestKey, root.stream, len(memLayers)-1, logf)
@@ -839,6 +948,8 @@ func Run(ctx context.Context, opts Options) (code int, retErr error) {
 	markRestore("disk_reconstruct_join")
 
 	waitRetention := func() error { return nil }
+	waitRetentionValidated := func() error { return nil }
+	asyncStartupDurability := config.AsyncStartupDurability()
 	if opts.CurrentRun != nil {
 		if !opts.EnableCheckpoint || opts.CurrentRun.SandboxID != opts.SandboxID {
 			return -1, errors.New("current disk retention requires checkpoint mode and matching sandbox identity")
@@ -886,10 +997,14 @@ func Run(ctx context.Context, opts Options) (code int, retErr error) {
 			storage = p.storage.BorrowWithFetcher(opts.Fetcher)
 			retentionCtx = artifact.WithPreparedCurrentDependencies(ctx, proof)
 		}
+		signalValidated, waitValidated := newPublicationGate()
+		waitRetentionValidated = waitValidated
+		retentionCtx = artifact.WithCurrentPublicationValidated(retentionCtx, func() { signalValidated(nil) })
 		retentionCfg := snapCfg
 		retain := func() error {
 			started := time.Now()
 			e := sandbox.RetainCurrentDiskPlan(retentionCtx, storage, opts.checkpointOwner, opts.CurrentRun, &retentionCfg, c0, sandboxSource.PortableRef, opts.checkpointPlan, capacities, opts.RefLocations, provenance)
+			signalValidated(e)
 			retained := time.Since(started)
 			closeStarted := time.Now()
 			e = errors.Join(e, storage.Close())
@@ -1088,18 +1203,19 @@ func Run(ctx context.Context, opts Options) (code int, retErr error) {
 			RelativeDir:  sandboxSource.RelativeDir,
 			BundleSource: firstBundleSource(sandboxSource.bundleSource, bundleSource),
 		},
-		MemoryBinding:   memoryBinding,
-		ManifestCfg:     opts.ManifestCfg,
-		Fetcher:         opts.Fetcher,
-		BundleReader:    firstBundleReader(sandboxSource.bundleReader, root.bundleReader),
-		BundleFetcher:   firstBundleFetcher(sandboxSource.bundleFetcher, root.bundleFetcher),
-		RefLocations:    opts.RefLocations,
-		CustomerKeyFn:   opts.CustomerKeyFn,
-		LocalCodec:      opts.LocalCodec,
-		LocalRequired:   opts.LocalRequired,
-		Forwards:        opts.Forwards,
-		Cgroup:          cg,
-		NotifyReadiness: opts.NotifyReadiness,
+		MemoryBinding:          memoryBinding,
+		ManifestCfg:            opts.ManifestCfg,
+		Fetcher:                opts.Fetcher,
+		BundleReader:           firstBundleReader(sandboxSource.bundleReader, root.bundleReader),
+		BundleFetcher:          firstBundleFetcher(sandboxSource.bundleFetcher, root.bundleFetcher),
+		RefLocations:           opts.RefLocations,
+		CustomerKeyFn:          opts.CustomerKeyFn,
+		LocalCodec:             opts.LocalCodec,
+		LocalRequired:          opts.LocalRequired,
+		Forwards:               opts.Forwards,
+		Cgroup:                 cg,
+		NotifyReadiness:        opts.NotifyReadiness,
+		AwaitStartupDurability: waitRetention,
 
 		StartPreparedCH: func() func(context.Context) (*exec.Cmd, error) {
 			if opts.PreparedRestore == nil {
@@ -1165,7 +1281,7 @@ func Run(ctx context.Context, opts Options) (code int, retErr error) {
 		// non-nil return aborts the run (ServeAndWait kills CH); we
 		// don't hand back a sandbox whose guest agent is unreachable.
 		PostSpawn: func(pc sandbox.PostSpawnCtx) error {
-			defer releaseRAMStartup()
+			defer func() { sourcePrefill.stop(); releaseRAMStartup() }()
 			postStarted := time.Now()
 			if opts.PreparedRestore != nil {
 				if !opts.PreparedRestore.RestoreAcknowledged(runDir) {
@@ -1185,6 +1301,11 @@ func Run(ctx context.Context, opts Options) (code int, retErr error) {
 					return fmt.Errorf("fork TAP hold before resume: %w", err)
 				}
 			}
+			if sourcePrefill != nil && sourcePrefill.mode == "kvm" {
+				if err := sourcePrefill.wait(pc.Ctx); err != nil {
+					return fmt.Errorf("source prefill before resume: %w", err)
+				}
+			}
 			pc.Logf("[restore ready gate] start_ns=%d end_ns=%d", postStarted.UnixNano(), time.Now().UnixNano())
 			var initialization *guestlink.RestoreInitialization
 			if len(opts.RestoreEnvdInit) > 0 {
@@ -1196,7 +1317,11 @@ func Run(ctx context.Context, opts Options) (code int, retErr error) {
 			if restoreDeadline <= 0 {
 				restoreDeadline = config.NoForcedTimeout
 			}
-			conn, restoredSpec, err := resumeAndConnect(pc.Ctx, waitRetention,
+			resumeFence := waitRetention
+			if asyncStartupDurability {
+				resumeFence = waitRetentionValidated
+			}
+			conn, restoredSpec, err := resumeAndConnect(pc.Ctx, resumeFence,
 				func(resumeCtx context.Context, submitted func()) error {
 					pc.Logf("restore persistence barrier joined wait=%s", time.Since(retentionWaitStarted))
 					err := (chapi.Client{Sock: pc.CHSock, RespDeadline: opts.HostCfg.CHApiDeadline()}).ResumeSubmittedContext(resumeCtx, submitted)
@@ -1216,7 +1341,23 @@ func Run(ctx context.Context, opts Options) (code int, retErr error) {
 			if err != nil {
 				return fmt.Errorf("restore persistence/resume/connect barrier: %w", err)
 			}
-			notifyReady := pc.NotifyReady
+			// Background prefill may overlap guest recovery, but errors must join
+			// before readiness is published. Demand reads still authenticate normally.
+			if sourcePrefill != nil && sourcePrefill.mode == "guest" {
+				if err := sourcePrefill.wait(pc.Ctx); err != nil {
+					conn.Close() // MUX has not taken ownership yet.
+					return fmt.Errorf("source prefill before ready: %w", err)
+				}
+			}
+			publishReady := func() {
+				if pc.NotifyReady != nil {
+					pc.NotifyReady()
+				}
+				// Arm only after persistence, guest initialization, MUX and network gates
+				// have succeeded. Creation admission is not sandbox readiness.
+				fetch.ExpireSourcePrefillAfterReady(root.stream, time.Second, pc.Logf)
+			}
+			notifyReady := publishReady
 			if forkGate != nil || initialization != nil {
 				notifyReady = nil
 			}
@@ -1236,16 +1377,25 @@ func Run(ctx context.Context, opts Options) (code int, retErr error) {
 				if err := forkGate.Release(); err != nil {
 					return fmt.Errorf("fork TAP release: %w", err)
 				}
-				if pc.NotifyReady != nil {
-					pc.NotifyReady()
-				}
+				publishReady()
 			}
-			if forkGate == nil && initialization != nil && pc.NotifyReady != nil {
-				pc.NotifyReady()
+			if forkGate == nil && initialization != nil {
+				publishReady()
 			}
 			pc.Logf("restore notify acked in %dµs (stdio MUX re-established: tty=%v); starting ping ticker",
 				time.Since(tRestore).Microseconds(), muxSpec.TTY)
 			pc.Pinger.Start(pc.Ctx)
+			// Ready is a volatile execution boundary in the explicit async
+			// mode. Keep publication owned by this live runner: errors terminate
+			// the VM via PostSpawn failure, and capture/cleanup join the same
+			// fence before releasing dependencies or claiming durable success.
+			if asyncStartupDurability {
+				if err := waitRetention(); err != nil {
+					return fmt.Errorf("asynchronous startup durability: %w", err)
+				}
+				pc.Logf("startup durability completed end_ns=%d", time.Now().UnixNano())
+			}
+
 			// Settled is only the node reservation lifecycle fact. Publish it as
 			// soon as ACK + MUX establishes the restored sandbox; it must not be
 			// delayed by, or made conditional on, sandbox-local CH normalization.
@@ -1690,6 +1840,20 @@ func openMemoryParentLayersCached(ctx context.Context, refs []string, opts Optio
 		}
 		if stream == nil {
 			stream, err = openMemorySnapshotRef(ctx, ref, opts)
+			if err == nil && stream.Size() == capacity && fingerprint != "" && parseErr == nil && (identity.Scheme == manifest.RefSchemeManifest || identity.Digest != "") && os.Getenv("KUASAR_TEMPLATE_CACHE_DEMAND_PREPARE") == "1" {
+				prepared, prepErr := prepareMemoryParentOnDemand(ctx, opts, fmt.Sprintf("%s:%s:%d", ref, fingerprint, capacity), stream, capacity)
+				if prepErr != nil {
+					_ = stream.Close()
+					return nil, fmt.Errorf("from_refs[%d] prepare parent: %w", i, prepErr)
+				}
+				if prepared != nil {
+					if closeErr := stream.Close(); closeErr != nil {
+						_ = prepared.Close()
+						return nil, closeErr
+					}
+					stream = prepared
+				}
+			}
 		}
 		if err != nil {
 			return nil, fmt.Errorf("from_refs[%d]: %w", i, err)

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"golang.org/x/sys/unix"
 	"io"
+	"log"
 	"net"
 	"os"
 	"sync"
@@ -461,12 +462,16 @@ func openMUXRestore(ctx context.Context, client *HostClient, epoch uint32, netwo
 	}
 	rawConn := conn
 	resultConn, spec, err := finishOpenMUX(rawConn, &proto.Message{
-		RestoreEnvdInit: body,
-		Type:            requestType,
-		ForkEntropy:     seed,
-		Epoch:           epoch,
-		WallclockNs:     time.Now().UnixNano(),
-		Network:         network,
+		RestoreEnvdInit:        body,
+		RestoreTrace:           os.Getenv("KUASAR_GUEST_ACK_TRACE") == "1",
+		RestoreReuseDiagBuffer: os.Getenv("KUASAR_GUEST_REUSE_DIAG_BUFFER") == "1",
+		RestoreCompactExecutor: os.Getenv("KUASAR_GUEST_COMPACT_EXECUTOR") == "1",
+		RestoreQuietInit:       os.Getenv("KUASAR_GUEST_QUIET_INIT") == "1",
+		Type:                   requestType,
+		ForkEntropy:            seed,
+		Epoch:                  epoch,
+		WallclockNs:            time.Now().UnixNano(),
+		Network:                network,
 	}, ackType, confirmed)
 	if !stopCancel() {
 		_ = rawConn.Close()
@@ -674,14 +679,33 @@ func openMUXViaExecContext(ctx context.Context, client *HostClient, spec *proto.
 }
 
 func finishOpenMUX(conn net.Conn, req *proto.Message, wantAck string, initialized ...*bool) (net.Conn, proto.StdioSpec, error) {
+	traceStart := time.Now()
+	traceWire := os.Getenv("CH_FORK_TIMING") != ""
+	if traceWire {
+		log.Printf("RESTORE_WIRE type=%s event=write_start ns=%d", req.Type, traceStart.UnixNano())
+	}
 	if err := proto.WriteMessage(conn, req); err != nil {
 		_ = conn.Close()
 		return nil, proto.StdioSpec{}, fmt.Errorf("write %s: %w", req.Type, err)
 	}
+	writeDone := time.Now()
+	if traceWire {
+		log.Printf("RESTORE_WIRE type=%s event=write_done ns=%d write_ns=%d", req.Type, writeDone.UnixNano(), writeDone.Sub(traceStart).Nanoseconds())
+	}
+	stopProfile := profileRestoreACK(req.Type)
 	resp, err := proto.ReadMessage(conn)
+	readDone := time.Now()
+	stopProfile()
+	if traceWire {
+		log.Printf("RESTORE_WIRE type=%s event=read_done ns=%d read_ns=%d", req.Type, readDone.UnixNano(), readDone.Sub(writeDone).Nanoseconds())
+	}
 	if err != nil {
 		_ = conn.Close()
 		return nil, proto.StdioSpec{}, fmt.Errorf("read %s: %w", wantAck, err)
+	}
+	if len(resp.RestoreTimings) > 0 {
+		payload, _ := json.Marshal(resp.RestoreTimings)
+		log.Printf("RESTORE_GUEST_ACK %s", payload)
 	}
 	if resp.Type != wantAck {
 		_ = conn.Close()

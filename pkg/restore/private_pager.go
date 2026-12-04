@@ -28,6 +28,19 @@ func startPrivatePager(parent context.Context, dir string, source uffd.SnapshotR
 	if err != nil {
 		return nil, err
 	}
+	return startPrivatePagerPlan(parent, dir, source, size, local)
+}
+
+func startPrivatePagerPlan(parent context.Context, dir string, source uffd.SnapshotReader, size uint64, local *privateLocalPlan) (func(), error) {
+	if path := os.Getenv("KUASAR_DUMP_MISSING"); path != "" && local != nil {
+		data, err := json.Marshal(local.missing)
+		if err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			return nil, err
+		}
+	}
 	ctx, cancel := context.WithCancel(parent)
 	path := filepath.Join(dir, "memory.sock")
 	listener, err := net.Listen("unix", path)
@@ -40,7 +53,41 @@ func startPrivatePager(parent context.Context, dir string, source uffd.SnapshotR
 		cancel()
 		return nil, err
 	}
-	descriptor, err := json.Marshal(map[string]any{"socket": path, "logical_bytes": size, "read_window_bytes": 64 << 10, "chunk_window": true, "native_handler": local == nil && os.Getenv("KUASAR_PRIVATE_NATIVE_UFFD") != "0", "local_file_plan": local != nil, "initialize_delta": local.inlineDelta()})
+	if os.Getenv("CH_FORK_TIMING") != "" {
+		var mapped, missing uint64
+		var files int
+		if local != nil {
+			files = len(local.files)
+			for _, e := range local.extents {
+				mapped += e[1]
+			}
+			for _, e := range local.missing {
+				missing += e[1]
+			}
+		}
+		log.Printf("[private RAM plan] local=%t files=%d mapped_bytes=%d missing_bytes=%d inline=%t", local != nil, files, mapped, missing, local.inlineDelta())
+	}
+	descriptorFields := map[string]any{"socket": path, "logical_bytes": size, "read_window_bytes": 64 << 10, "chunk_window": true, "native_handler": local == nil && os.Getenv("KUASAR_PRIVATE_NATIVE_UFFD") != "0", "local_file_plan": local != nil, "initialize_delta": local.inlineDelta() && os.Getenv("KUASAR_PRIVATE_INLINE_DELTA") != "0"}
+	// Preserve the default descriptor and small-delta path. Only the opt-in
+	// mixed protocol requires a matching VMM.
+	if os.Getenv("KUASAR_PRIVATE_HYBRID_DELTA") == "1" && local != nil && !local.inlineDelta() {
+		descriptorFields["initialize_small_delta"] = true
+	}
+	if os.Getenv("KUASAR_RESIDENCY_HINT") != "" && local != nil {
+		selected, err := recordedPrivateDelta(local.missing)
+		if err != nil {
+			listener.Close()
+			cancel()
+			return nil, err
+		}
+		descriptorFields["initialize_delta"] = false
+		delete(descriptorFields, "initialize_small_delta")
+		descriptorFields["recorded_delta"] = selected
+		if os.Getenv("KUASAR_ASYNC_RESIDENCY") == "1" {
+			descriptorFields["prefetch_recorded"] = true
+		}
+	}
+	descriptor, err := json.Marshal(descriptorFields)
 	if err == nil {
 		err = os.WriteFile(filepath.Join(dir, "memory-ranges.manifest.json"), descriptor, 0600)
 	}
@@ -122,6 +169,15 @@ func servePrivatePagesWithPlan(ctx context.Context, conn net.Conn, source uffd.S
 		}
 	}
 	var data []byte
+	var timing *log.Logger
+	if path := os.Getenv("KUASAR_PAGE_COST_FILE"); path != "" {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		timing = log.New(f, "", 0)
+	}
 	for {
 		var header [16]byte
 		if _, err := io.ReadFull(conn, header[:]); err != nil {
@@ -133,6 +189,28 @@ func servePrivatePagesWithPlan(ctx context.Context, conn net.Conn, source uffd.S
 				return fmt.Errorf("native private pager requires an unmapped source")
 			}
 			return serveNativePrivateUFFD(ctx, conn, source, size, n)
+		}
+		if n == 0 && off == 2 && local != nil && os.Getenv("KUASAR_RESIDENCY_HINT") != "" {
+			selected, err := recordedPrivateDelta(local.missing)
+			if err != nil {
+				return err
+			}
+			stats, err := writePrivateDelta(ctx, conn, source, selected)
+			log.Printf("PRIVATE_DELTA_RECORDED bytes=%d ranges=%d ok=%t", stats.bytes, len(selected), err == nil)
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		if n == 0 && off == 1 && local != nil && os.Getenv("KUASAR_PRIVATE_HYBRID_DELTA") == "1" {
+			selected := smallPrivateDelta(local.missing)
+			started := time.Now()
+			stats, err := writePrivateDelta(ctx, conn, source, selected)
+			log.Printf("PRIVATE_DELTA_HYBRID bytes=%d ranges=%d reads=%d batches=%d resolve_ns=%d read_ns=%d write_ns=%d elapsed_ns=%d ok=%t", stats.bytes, len(selected), stats.reads, stats.batches, stats.resolve.Nanoseconds(), stats.read.Nanoseconds(), stats.write.Nanoseconds(), time.Since(started).Nanoseconds(), err == nil)
+			if err != nil {
+				return err
+			}
+			continue
 		}
 		if n == 0 && off == 0 && local.inlineDelta() {
 			started := time.Now()
@@ -155,6 +233,10 @@ func servePrivatePagesWithPlan(ctx context.Context, conn net.Conn, source uffd.S
 		if n == 0 || n > 2<<20 || off%4096 != 0 || n%4096 != 0 || off > size || n > size-off {
 			return fmt.Errorf("invalid private page request")
 		}
+		var received, readStarted, readDone time.Time
+		if timing != nil {
+			received = time.Now()
+		}
 		requiredOffset := off
 		var resolved sparse.Run
 		if chunkWindow {
@@ -169,6 +251,9 @@ func servePrivatePagesWithPlan(ctx context.Context, conn net.Conn, source uffd.S
 		} else {
 			data = data[:n]
 		}
+		if timing != nil {
+			readStarted = time.Now()
+		}
 		err := readResolvedPrivateRange(ctx, source, resolved, data, off)
 		if err != nil && window && n > 4096 {
 			// Speculative neighbors must not turn a readable required page
@@ -180,6 +265,9 @@ func servePrivatePagesWithPlan(ctx context.Context, conn net.Conn, source uffd.S
 		}
 		if err != nil {
 			return err
+		}
+		if timing != nil {
+			readDone = time.Now()
 		}
 		// Send the authenticated window and its framing in one writev on a
 		// Unix socket. Separate header writes otherwise wake the fault thread
@@ -197,6 +285,10 @@ func servePrivatePagesWithPlan(ctx context.Context, conn net.Conn, source uffd.S
 		buffers := net.Buffers{replyHeader[:replyHeaderLen], data}
 		if _, err := buffers.WriteTo(conn); err != nil {
 			return err
+		}
+		if timing != nil {
+			end := time.Now()
+			timing.Printf("PAGER_COST ns=%d pid=%d socket=%s requested=%d offset=%d bytes=%d received_ns=%d read_started_ns=%d read_done_ns=%d end_ns=%d", end.UnixNano(), os.Getpid(), conn.LocalAddr(), requiredOffset, off, n, received.UnixNano(), readStarted.UnixNano(), readDone.UnixNano(), end.UnixNano())
 		}
 	}
 }
@@ -275,4 +367,54 @@ func privateChunkWindow(source uffd.SnapshotReader, off, count, size uint64) (sp
 		return nil, off, count, nil
 	}
 	return window, start, end - start, nil
+}
+
+// Experimental selection based only on authenticated range geometry, not workload.
+func smallPrivateDelta(missing [][2]uint64) [][2]uint64 {
+	var out [][2]uint64
+	var total uint64
+	for _, e := range missing {
+		if e[0]%4096 == 0 && e[1] > 0 && e[1]%4096 == 0 && e[1] <= 64<<10 && e[1] <= (8<<20)-total {
+			out = append(out, e)
+			total += e[1]
+		}
+	}
+	return out
+}
+
+func recordedPrivateDelta(missing [][2]uint64) ([][2]uint64, error) {
+	f, err := os.Open(os.Getenv("KUASAR_RESIDENCY_HINT"))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var hint struct {
+		Present [][2]uint64 `json:"present_ranges"`
+	}
+	if err = json.NewDecoder(io.LimitReader(f, 16<<20)).Decode(&hint); err != nil {
+		return nil, err
+	}
+	var end uint64
+	for _, e := range hint.Present {
+		if e[0] < end || e[0]%4096 != 0 || e[1] == 0 || e[1]%4096 != 0 || e[0]+e[1] < e[0] {
+			return nil, fmt.Errorf("invalid resident hint")
+		}
+		end = e[0] + e[1]
+	}
+	out := make([][2]uint64, 0)
+	var total uint64
+	for _, m := range missing {
+		for _, h := range hint.Present {
+			lo, hi := max(m[0], h[0]), min(m[0]+m[1], h[0]+h[1])
+			if hi > lo {
+				n := hi - lo
+				if n > (64<<20)-total {
+					return nil, fmt.Errorf("resident hint exceeds experiment budget")
+				}
+				out = append(out, [2]uint64{lo, n})
+				total += n
+			}
+		}
+	}
+	return out, nil
 }

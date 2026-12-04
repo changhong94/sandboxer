@@ -247,6 +247,10 @@ func runExecOverConn(c net.Conn, spec proto.ExecSpec, stdioMode stdio.Mode) int 
 }
 
 func runExecOverConnWithRemoteRedaction(c net.Conn, spec proto.ExecSpec, stdioMode stdio.Mode, redactHandshake bool) int {
+	trace := os.Getenv("CH_FORK_TIMING") != ""
+	if trace {
+		fmt.Fprintf(os.Stderr, "EXEC_CLIENT event=request ns=%d\n", time.Now().UnixNano())
+	}
 	if err := ctl.WriteMessage(c, &ctl.Request{Type: ctl.TypeExecRequest, Exec: &spec}); err != nil {
 		fmt.Fprintf(os.Stderr, "exec: send request: %v\n", err)
 		return 1
@@ -273,6 +277,9 @@ func runExecOverConnWithRemoteRedaction(c net.Conn, spec proto.ExecSpec, stdioMo
 		return 1
 	}
 
+	if trace {
+		fmt.Fprintf(os.Stderr, "EXEC_CLIENT event=ack ns=%d\n", time.Now().UnixNano())
+	}
 	// The conn now speaks the stdio MUX end-to-end with the guest.
 	established := *resp.Stdio
 	ss := stdio.StreamSetFor(established)

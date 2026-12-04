@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"sync"
+	"time"
 
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 	"github.com/kuasar-sandbox/sandboxer/pkg/proto"
@@ -19,6 +21,11 @@ import (
 // MUX_CLOSE handshake — runs end-to-end between `sandbox-ctl exec` and
 // the guest; the run process is a dumb byte relay after the handshake.
 func ServeExecRequest(ctx context.Context, conn net.Conn, req ctl.Request, vsockBase string, logf func(string, ...any)) {
+	started := time.Now()
+	trace := os.Getenv("CH_FORK_TIMING") != ""
+	if trace {
+		logf("EXEC_RELAY event=received ns=%d", started.UnixNano())
+	}
 	defer conn.Close()
 	if req.Exec == nil || len(req.Exec.Argv) == 0 {
 		_ = ctl.WriteMessage(conn, ctl.Response{Type: ctl.TypeError, Msg: "exec: empty argv"})
@@ -31,10 +38,16 @@ func ServeExecRequest(ctx context.Context, conn net.Conn, req ctl.Request, vsock
 		_ = ctl.WriteMessage(conn, ctl.Response{Type: ctl.TypeError, Msg: err.Error()})
 		return
 	}
+	if trace {
+		logf("EXEC_RELAY event=guest_ack ns=%d elapsed_ns=%d", time.Now().UnixNano(), time.Since(started).Nanoseconds())
+	}
 	defer guestConn.Close()
 	if err := ctl.WriteMessage(conn, ctl.Response{Type: ctl.TypeExecAck, Stdio: &established}); err != nil {
 		logf("exec: write ack to ctl client: %v", err)
 		return
+	}
+	if trace {
+		logf("EXEC_RELAY event=relay_start ns=%d", time.Now().UnixNano())
 	}
 	pipeConns(ctx, conn, guestConn)
 }

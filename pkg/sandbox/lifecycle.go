@@ -118,12 +118,15 @@ type RunSourceBinding struct {
 // MemorySourceBinding is restore-only, non-serializable lookup/provenance for
 // the current S. Disk state is intentionally absent: it belongs to C0/E.
 type MemorySourceBinding struct {
-	ComparisonMemory func(context.Context, string, uint64) (fetch.Stream, error)
-	SnapshotRef      string
-	RuntimeRef       string
-	RelativeDir      string
-	FromRefs         []string
-	BundleSource     *BundleSourceBinding
+	// Called only after a memory dependency has been successfully published.
+	// The upload path preserves its authenticated memory view exactly.
+	PublishedMemoryRef func(context.Context, string, string) error
+	ComparisonMemory   func(context.Context, string, uint64) (fetch.Stream, error)
+	SnapshotRef        string
+	RuntimeRef         string
+	RelativeDir        string
+	FromRefs           []string
+	BundleSource       *BundleSourceBinding
 }
 
 // BundleSourceBinding keeps physical Bundle lookup separate from logical
@@ -1652,14 +1655,19 @@ func handleSnapshotRequest(
 	}
 	defer func() { err = errors.Join(err, history.Close()) }()
 	var memoryComparison fetch.Stream
-	if opts.PrivateRAMFork && mergeRef && snapshotMode == ctl.SnapshotModeLocal && !req.Upload {
-		memoryComparison, err = comparisonMemory(ctx, opts, history.refs, uint64(mfd.Size()))
+	if opts.PrivateRAMFork && mergeRef {
+		var baseRef string
+		baseRef, memoryComparison, err = imageBaselineComparison(ctx, opts, uint64(mfd.Size()))
 		if err != nil {
 			return ctl.Response{}, fmt.Errorf("snapshot comparison base: %w", err)
 		}
 		if memoryComparison != nil {
 			defer func() { err = errors.Join(err, memoryComparison.Close()) }()
-			history.base = "" // The same retained suffix supplies unchanged pages.
+			if closeErr := history.Close(); closeErr != nil {
+				return ctl.Response{}, closeErr
+			}
+			history = &memoryHistory{refs: []string{baseRef}}
+			logf("snapshot image baseline: selected=%s", baseRef)
 		}
 	}
 	resultMemoryRefs := history.refs
@@ -1770,6 +1778,11 @@ func handleSnapshotRequest(
 		}
 		for i := range captureMemoryRefs {
 			if replacement := bundleRefReplacements[captureMemoryRefs[i]]; replacement != "" {
+				if req.Upload && opts.MemoryBinding != nil && opts.MemoryBinding.PublishedMemoryRef != nil {
+					if err := opts.MemoryBinding.PublishedMemoryRef(ctx, captureMemoryRefs[i], replacement); err != nil {
+						return ctl.Response{}, fmt.Errorf("published memory dependency: %w", err)
+					}
+				}
 				captureMemoryRefs[i] = replacement
 			}
 		}

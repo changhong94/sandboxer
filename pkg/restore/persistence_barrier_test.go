@@ -33,3 +33,27 @@ func TestPersistenceBarrierFailureBlocksResumeAndSurvivesCleanup(t *testing.T) {
 		t.Fatal("lost persistence failure")
 	}
 }
+
+func TestPublicationValidationGatePreservesFailure(t *testing.T) {
+	signal, wait := newPublicationGate()
+	failure := errors.New("owner validation failed")
+	signal(failure)
+	signal(nil)
+	if !errors.Is(wait(), failure) {
+		t.Fatal("validation failure lost")
+	}
+}
+func TestPublicationValidationGateDoesNotClaimDurability(t *testing.T) {
+	signal, wait := newPublicationGate()
+	signal(nil)
+	if err := wait(); err != nil {
+		t.Fatal(err)
+	}
+	failure := errors.New("fsync failed after validation")
+	signal(failure)
+	// The durable join independently retains the later failure.
+	durable := beginPersistence(func() error { return failure })
+	if !errors.Is(durable(), failure) {
+		t.Fatal("durable failure lost")
+	}
+}

@@ -61,3 +61,36 @@ func TestCompareFrozenMemoryRejectsShortRead(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// B is saved against the original image, not against A. Reverted pages
+// inherit the image while explicit zeros continue masking nonzero image bytes.
+func TestImageBaselineRebaseDropsHistoricalOverwrite(t *testing.T) {
+	base := pageMemory([]sparse.RunKind{sparse.Data, sparse.Data, sparse.Zero}, []byte{5, 7, 0})
+	a := pageMemory([]sparse.RunKind{sparse.Data, sparse.Data, sparse.Data}, []byte{9, 8, 6})
+	b := pageMemory([]sparse.RunKind{sparse.Data, sparse.Zero, sparse.Data}, []byte{5, 0, 4})
+	da, _, err := CompareFrozenMemory(context.Background(), a, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, _, err := CompareFrozenMemory(context.Background(), b, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, _ := da.RunAt(0, 4096)
+	reverted, _ := db.RunAt(0, 4096)
+	zero, _ := db.RunAt(4096, 4096)
+	if old.Kind() != sparse.Data || reverted.Kind() != sparse.Hole || zero.Kind() != sparse.Zero {
+		t.Fatal("rebase lost overwrite, revert, or zero semantics")
+	}
+	restored := fetch.NewLayered(memoryBorrow{db}, memoryBorrow{base})
+	got, want := make([]byte, 3*4096), make([]byte, 3*4096)
+	if _, err = restored.ReadAt(context.Background(), got, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = b.ReadAt(context.Background(), want, 0); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatal("B still depends on historical A")
+	}
+}

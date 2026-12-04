@@ -169,6 +169,7 @@ func (s *ProcessStorage) RetainCurrentDisks(ctx context.Context, owner *diffstor
 		set.Dependencies = append(set.Dependencies, entry)
 	}
 	mark("resolve_dependencies")
+	currentPublicationValidated(ctx)
 	return writeCurrentJSON(filepath.Join(owner.Directory, currentDisksName), &set)
 }
 
